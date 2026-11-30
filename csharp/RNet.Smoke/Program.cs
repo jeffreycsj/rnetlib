@@ -194,3 +194,5 @@ Console.WriteLine("PASS invalid config and concurrent disposal");
 LifecycleTests.Run();
 
 CheckedCloseTests.Run();
+
+QueueMetricsTests.Run();

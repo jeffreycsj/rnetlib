@@ -574,3 +574,14 @@ Quickstart 已使用 checked Close；失败即使进入 Dispose 兜底也不会�
 修改前 C# 全套基线通过；新增回归首先因接口缺失而编译失败（并非运行时行为失败），实现后通过。真实 TCP/UDP/KCP 覆盖同键替换、字节调整、查询不重置、不隐式冲刷、零容量 flush、转交后清空、会话关闭丢弃及 Dispose 后拒绝。`make -j1 csharp-test`、`make -j1 doc-check structure-check`、独立 DLL/原生库消费的 Smoke 均通过，C# 构建零警告。最终 diff 检查通过，运行使用至少保留 15 GiB 的内存守护。
 
 临时证据：`/tmp/netlib-realtime-{baseline,red,green,checks,consumer}.log`。本批只验证 Linux x86_64 / .NET 8，未新增回压丢弃或发送失败故障注入；未重跑完整 Rust workspace/Clippy、其他语言集成、完整发布资格或远端 CI。C# 优先级队列、协商缓冲和传输待发快照的类型化查询尚待补齐，相关数据目前可从 Prometheus 文本读取。第 6 项不整体勾选，目标弱网/长稳仍在功能完善后执行；未提交、推送或发布。
+
+
+## 第六阶段 F：C# 剩余队列指标（2026-11-27）
+
+沿用用户确认继续补齐的范围：`ScheduledQueueSnapshot()`、`RangeBufferSnapshot()`、`TransportLatestSnapshot()`，只包装现有 C ABI，原生布局、wire 和默认值不变。类型按职责放在 `GameQueueMetrics.cs`；优先级数组以顺序布局的 Low/Normal/High/Critical 值类型呈现，调用方不需要 unsafe，查询不推进工作或清零计数，并使用既有 runtime lease 保证调用期间所有权。
+
+已完成上述三个接口及逐成员 XML 注释，接入文档已改为现行类型化入口。原 C# 全套基线通过；新增测试在接口缺失时编译失败（不是运行时失败），实现后通过。真实 TCP/UDP/KCP 覆盖各优先级不同计数、满队列 WouldBlock、过期、转交延迟/tick=0 样本、关闭清理、TCP/KCP worker pickup 与 UDP 边界；额外检查协商缓冲初始值及自定义限额、Stop 后查询和 Close/Dispose 后拒绝。分位数/最大值与现有 Prometheus 导出交叉核对，值副本不随队列活动改变。
+
+对抗性复核检查了三个顺序布局、嵌套计数结构及原生字段顺序；真实 ABI 写入和结构大小回归通过。所有查询持有既有 runtime lease，不导出 token 或指针给调用方，不引入额外数组分配，也不改变原生队列策略。未发现本批新增的高置信逻辑缺陷。测试未注入协商早到缓冲溢出、transport pending 替换竞争及各类转交失败；零值检查不能替代这些失败路径覆盖。只验证 Linux x86_64 / .NET 8，不延伸到其他平台或 AOT。
+
+最终 `make -j1 csharp-test doc-check structure-check DOTNET=/data/tmp/rnet-dotnet/dotnet`、独立 DLL/原生库消费 Smoke 及 diff 检查通过。临时证据：`/tmp/netlib-queue-metrics-{baseline,red,green,final,consumer}.log`。构建串行并由内存守护保留至少 15 GiB；未重跑完整 Rust workspace/Clippy、其他语言动态集成、ASan/Miri/Loom、完整发布包或远端 CI。第 6 项整体复核仍未全部完成；后续继续接口边界复查及干净发布树资格，目标弱网和长稳最后执行。本批未提交或推送，不作为生产认证。

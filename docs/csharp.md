@@ -81,7 +81,17 @@ LD_LIBRARY_PATH="$PWD/lib" dotnet run --project csharp/RNet.Quickstart -c Releas
 
 `SetMetricsLogInterval(ms)` 默认 30 秒，0 关闭，由 poll 触发 `game_latency_summary`：累计样本 count、P90/P95/P99/P99.9/max（微秒）、发送队列和 logger 丢弃/异常。不是每包日志，也不是滑动窗口 SLO；无样本的零不能解释为零延迟。
 
-`RealtimeQueueSnapshot()` 返回 LatestOnly 游戏待发队列的类型化快照，不发送消息、不重置计数。`QueuedMessages`/`QueuedBytes` 是当前待发键数和含 envelope 预留的字节数；`Replaced` 是同键替换累计次数；`ClosedDropped`、`BackpressureDropped`、`SendFailed` 区分清理、回压后无法重新入队和其他发送失败；`AdmissionRejected` 包含预算/键数上限拒绝；`Forwarded` 只表示传输层已接受，不表示送达。传输层后续替换、优先级队列和协商缓冲的指标仍从 Prometheus 文本查询。
+`RealtimeQueueSnapshot()` 返回 LatestOnly 游戏待发队列的类型化快照，不发送消息、不重置计数。`QueuedMessages`/`QueuedBytes` 是当前待发键数和含 envelope 预留的字节数；`Replaced` 是同键替换累计次数；`ClosedDropped`、`BackpressureDropped`、`SendFailed` 区分清理、回压后无法重新入队和其他发送失败；`AdmissionRejected` 包含预算/键数上限拒绝；`Forwarded` 只表示传输层已接受，不表示送达。传输层后续替换由 `TransportLatestSnapshot()` 单独记录。
+
+另有三个类型化查询，均不推进发送或定时器、不重置计数；Stop 后可查询，Close 成功或 Dispose 后抛出 `ObjectDisposedException`，关闭进行中抛出 `RNetException`：
+
+| 接口 | 指标与边界 |
+| --- | --- |
+| `ScheduledQueueSnapshot()` | 优先级队列当前消息/预留字节，预算拒绝、过期、关闭丢弃、发送失败、回压重新入队和转交累计计数；`AdmittedByPriority` / `ForwardedByPriority` 通过 `.Low` / `.Normal` / `.High` / `.Critical` 查询。延迟是本地入队至传输接受的累计分布，`QueueDelayP90Us/P95Us/P99Us/MaxUs` 单位为微秒；`TickQueueDelay*` 只统计携带 tick 的消息，tick=0 也算。`*Samples=0` 表示未采样，过期/丢弃不产生转交延迟样本。 |
+| `RangeBufferSnapshot()` | 业务版本协商期间的早到消息缓冲，包括已经 ready 但尚未取走的数据；当前量、峰值、运行时限额和两类预算拒绝计数。字节数只含 payload；空缓冲不是“没有连接”。 |
+| `TransportLatestSnapshot()` | TCP/KCP 从游戏队列转交后的待发槽替换、worker 取走和各类准入失败累计计数。UDP 普通转交不计入 worker pickup；取走不等于送达，之后不可撤回。各字段独立采样，不保证跨字段原子一致。 |
+
+这些指标都是 runtime 级聚合，不包含玩家标签。单次返回值是托管值副本；不同查询之间可能有并发活动，不能拼成一个原子快照。
 
 `MetricsSnapshot()` 返回类型化游戏指标，`PrometheusSnapshot()` 覆盖传输/排队/恢复/协商等完整文本指标。`QualitySnapshot(session)` 和 `ClockSyncSnapshot(session)` 未采样返回 null。时钟偏移是含排队的近似传输测量，不是可信反外挂时钟。日志以 runtime/endpoint/session/correlation 关联事件；聚合指标不包含玩家标签。
 
