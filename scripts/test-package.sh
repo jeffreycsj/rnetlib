@@ -20,6 +20,10 @@ cmp "${original_package}/SHA256SUMS" "${package_dir}/SHA256SUMS"
 "${PYTHON:-python3}" -B scripts/package_evidence.py verify --package "${package_dir}"
 test -x "${package_dir}/bin/game_soak"
 test -x "${package_dir}/bin/game_probe"
+# The binary distribution must carry the crypto dependency notices and provenance.
+for notice in LICENSE-MIT LICENSE-APACHE DALEK-LICENSE UPSTREAM.md upstream.Cargo.lock upstream-manifest.json; do
+  cmp "${project_dir}/vendor/rnet-snow/${notice}" "${package_dir}/licenses/rnet-snow/${notice}"
+done
 (
   cd "${package_dir}/examples/operations"
   "${PROMTOOL:-promtool}" check config prometheus.example.json

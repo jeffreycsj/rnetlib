@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import tempfile
 
+from check_crypto_dependencies import inspect
+
 
 def main():
     root = Path(__file__).resolve().parent.parent
@@ -23,6 +25,7 @@ def main():
             '[package]', 'name = "rnet-rust-consumer"', 'version = "0.0.0"',
             'edition = "2021"', 'publish = false', '[workspace]',
             '[dependencies]', 'bytes = "1.10.1"',
+            'rnet-security = { path = ' + json.dumps(str(root / 'crates/rnet-security')) + ' }',
             'rnet-core = { path = ' + json.dumps(str(root / 'crates/rnet-core')) + ' }',
             'rnet-transport = { path = ' + json.dumps(str(root / 'crates/rnet-transport')) + ' }',
             '',
@@ -31,6 +34,9 @@ def main():
         shutil.copyfile(root / "Cargo.lock", project / "Cargo.lock")
         shutil.copyfile(root / "scripts/fixtures/rust-consumer.rs", project / "tests/boundaries.rs")
         shutil.copyfile(root / "crates/rnet-transport/tests/kcp_engine.rs", project / "tests/kcp_engine.rs")
+        shutil.copyfile(root / "crates/rnet-security/tests/handshake.rs", project / "tests/handshake.rs")
+        # This independent root must resolve the patched graph without SDK patches or profiles.
+        inspect(project / "Cargo.toml", locked=False)
         env = dict(os.environ, CARGO_BUILD_JOBS="1")
         env["CARGO_TARGET_DIR"] = str(root / "target/rust-consumer")
         for profile in ([], ["--release"]):

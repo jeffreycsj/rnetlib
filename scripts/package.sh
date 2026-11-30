@@ -8,6 +8,7 @@ destination="${project_dir}/dist/linux-${architecture}"
 cd "${project_dir}"
 mkdir -p target
 provenance_dir="$(mktemp -d "${project_dir}/target/package-source.XXXXXX")"
+"${PYTHON:-python3}" -B scripts/check_crypto_dependencies.py
 "${PYTHON:-python3}" -B scripts/package_evidence.py capture --output "${provenance_dir}/source.json"
 # Reject stale SDK declarations before modifying the package destination. The check
 # builds the release library and compares its Cargo-generated header to the SDK copy.
@@ -67,6 +68,12 @@ install -m 0644 Cargo.lock LICENSE README.md SECURITY.md go.mod "${destination}/
 mkdir -p "${destination}/licenses/rnet-kcp"
 install -m 0644 vendor/rnet-kcp/LICENSE vendor/rnet-kcp/UPSTREAM.md \
   vendor/rnet-kcp/upstream.Cargo.lock "${destination}/licenses/rnet-kcp/"
+
+mkdir -p "${destination}/licenses/rnet-snow"
+install -m 0644 vendor/rnet-snow/LICENSE-MIT vendor/rnet-snow/LICENSE-APACHE \
+  vendor/rnet-snow/DALEK-LICENSE vendor/rnet-snow/UPSTREAM.md \
+  vendor/rnet-snow/upstream.Cargo.lock vendor/rnet-snow/upstream-manifest.json \
+  "${destination}/licenses/rnet-snow/"
 
 "${PYTHON:-python3}" -B scripts/package_evidence.py seal \
   --before "${provenance_dir}/source.json" --package "${destination}"

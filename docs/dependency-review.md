@@ -2,7 +2,7 @@
 
 ## Noise and cryptography
 
-- `snow = 0.10.0`, MIT/Apache-2.0, implements Noise revision 34. The version is newer than the 0.9.5 stateful transport nonce-desynchronization security fix and the 0.9.6 PSK validation fix.
+- `rnet-snow = 0.1.0` (dependency alias `snow`), MIT/Apache-2.0, is a manifest-only local copy of Snow 0.10.0 and implements Noise revision 34. [Provenance and exact patch](../vendor/rnet-snow/UPSTREAM.md) retain the upstream identity. The upstream Snow version is newer than the 0.9.5 stateful transport nonce-desynchronization security fix and the 0.9.6 PSK validation fix.
 - `ring = 0.17.14`, ISC-style license, is used for HMAC cookie generation and OS randomness.
 - `zeroize = 1.9.0`, MIT/Apache-2.0, clears Rust-owned static private-key buffers on drop.
 - The selected handshake is `Noise_XX_25519_ChaChaPoly_BLAKE2s`. Server identity is meaningful only because the client pins the expected server public key; XX without out-of-band verification would not prevent an active attacker.
@@ -54,3 +54,32 @@ the updated source. This dependency change is not target-environment certificati
 
 The exact repository results, sanitizer/Miri scope, short transport probe, and final external gates
 are recorded in [game-production-qualification.md](game-production-qualification.md).
+
+
+## Dalek safety update (2026-11-30)
+
+The fresh gate for `d2155c1` failed on
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html).
+The affected operation is AVX-512 Edwards/Ristretto scalar multiplication; the
+advisory explicitly excludes X25519 x-only arithmetic used by RNet and Snow.
+This is not evidence of an exploitable RNet handshake, nor an advisory waiver.
+
+The workspace and local Snow copy now require dalek >=5.1.0; main and fuzz locks
+resolve 5.1.0. Rust 1.85 is retained. Snow's Rust sources/build script/tests are
+unchanged from its pinned release archive, and the import guard checks their
+hashes plus the exact permitted manifest patch. The vendor is a direct path
+dependency excluded from workspace members, so its upstream benchmark dev
+requirements cannot reintroduce dalek 4.x into SDK/fuzz graphs.
+
+`make check`, `make dependency-check`, packaging and the separate Rust consumer
+validate the effective crypto graph; an upgraded lock alone or root-only Cargo
+patch does not meet this contract. The dependency gate additionally scans Snow's
+upstream registry identity even though the local package is renamed. SDK archives
+carry MIT/Apache notices, the patched dalek BSD notice and origin metadata.
+No security ignore, license exception or new cryptographic implementation is added.
+
+Standard RFC 7748 vectors cover identity restoration and the actual Snow DH
+resolver. Independent consumers exercise RNet's existing handshake/pin/encryption
+regressions. The vendored upstream dev/benchmark suite is not included in this
+claim. Updated-source validation must be recorded separately; pre-update passes
+and the old SDK archive do not qualify this change.

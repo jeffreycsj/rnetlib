@@ -36,6 +36,11 @@ repository policy to both dependency graphs with `--locked`, so qualification ca
 silently re-resolve them. Policy-permitted duplicate-version warnings remain visible.
 Any failed check stops this gate. This covers the fuzz harness dependencies as well as
 the shipped library; it does not constitute an independent dependency security audit.
+The gate also audits the pinned Snow and KCP upstream registry identities, then
+verifies the manifest-only Snow source import and both effective crypto dependency
+graphs. This prevents a local package rename or a root-only override from hiding
+an affected dependency. The independent Rust consumer repeats graph validation.
+
 The approved NCSA exception is restricted to fuzz-only `libfuzzer-sys = 0.4.13`;
 upgrading it requires renewed license review. NCSA is not globally allowed, and
 the exception does not relax advisory checks.

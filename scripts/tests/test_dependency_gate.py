@@ -13,6 +13,8 @@ CHECKS = [
     "audit --file fuzz/Cargo.lock --deny warnings",
     "deny --manifest-path fuzz/Cargo.toml --locked --config deny.toml check",
     "audit --file vendor/rnet-kcp/upstream.Cargo.lock --deny warnings",
+    "audit --file vendor/rnet-snow/upstream.Cargo.lock --deny warnings",
+    "python -B scripts/check_crypto_dependencies.py",
 ]
 
 
@@ -46,9 +48,13 @@ class DependencyGateTests(unittest.TestCase):
             cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$RNET_TEST_CALLS"\n'
                              'test "$*" != "$RNET_TEST_FAIL"\n')
             cargo.chmod(0o755)
+            python = root / "python"
+            python.write_text('#!/bin/sh\nprintf "python %s\\n" "$*" >> "$RNET_TEST_CALLS"\n'
+                              'test "python $*" != "$RNET_TEST_FAIL"\n')
+            python.chmod(0o755)
             calls = root / "calls"
             env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
-                       RNET_TEST_CALLS=str(calls), RNET_TEST_FAIL=fail, MAKEFLAGS="")
+                       RNET_TEST_CALLS=str(calls), RNET_TEST_FAIL=fail, MAKEFLAGS="", PYTHON=str(python))
             result = subprocess.run(["make", "-j1", "dependency-check"], cwd=ROOT,
                                     env=env, capture_output=True, text=True, timeout=10)
             return result, calls.read_text().splitlines()

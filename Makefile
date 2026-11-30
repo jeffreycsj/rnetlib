@@ -110,6 +110,7 @@ miri-test:
 	cargo +$(RNET_NIGHTLY) miri test -p rnet-core -p rnet-protocol
 
 check:
+	"$(PYTHON)" -B scripts/check_crypto_dependencies.py
 	$(MAKE) structure-check
 	cargo fmt --check
 	$(MAKE) ops-test
@@ -149,6 +150,8 @@ dependency-check:
 	cargo deny --manifest-path fuzz/Cargo.toml --locked --config deny.toml check
 	# Retain vulnerability tracking for the renamed vendored source identity.
 	cargo audit --file vendor/rnet-kcp/upstream.Cargo.lock --deny warnings
+	cargo audit --file vendor/rnet-snow/upstream.Cargo.lock --deny warnings
+	"$(PYTHON)" -B scripts/check_crypto_dependencies.py
 
 package-smoke:
 	bash scripts/test-package.sh
