@@ -2,24 +2,51 @@
 
 This record separates repository qualification from target-environment certification.
 
-## Current release status (2026-11-25)
+## Current release status (2026-12-01)
 
-**Candidate, not certified. Ordinary CI passed on clean commit
-`8be4ae41cc07bee7896685b80509d559693540ef`; final release and target-environment
-qualification remain incomplete.** The October local suites below are historical
-snapshots, not evidence for this commit or later changes. See the
-[incremental migration record](single-current-api.md) for earlier checks.
+**Candidate, not target-environment certified. All nine local repository qualification
+gates passed on clean commit `c053533b85dfe6aa031f6a9a8a1f8406a498de3c`.**
+The 2026-11-30 run used strict resource limits and `suite --release`; its summary is
+`passed`, not a dirty-worktree development result. Hosted qualification, approved
+Release archival, real-game acceptance and independent security review remain
+unverified. Target weak-network tests and 24–72 hour soak remain the final stage.
 
-Final qualification must reference one clean release commit and its exact native/SDK package
-hashes. Old-endpoint removal, single-wire game negotiation, public exact/range API consolidation
-and historical frame-field cleanup are implemented. Rerun repository/ABI/multilanguage,
-Go race, ASan fuzz, Miri and Loom gates on the final release tree; only then perform
-target weak-network tests and 24–72 hour soak. None of these local checks constitutes an
-independent audit of snow, ring or their Noise/KCP integration.
+This record applies only to that commit and exact SDK. Later source/dependency changes
+require new qualification; historical CI and local passes do not transfer automatically.
+The documentation below was written after the run and is not in its source fingerprint
+or packaged documentation. No runtime, SDK, build configuration or test changed in this
+recording update. See the [migration record](single-current-api.md) for earlier checks.
 
 Linux guard-page ABI checks do not qualify other operating systems. Managed integration evidence
 is limited to Linux x86_64 / .NET 8, not Windows, macOS, Unity/IL2CPP or mobile. Target capacity and
 long-term stability remain unmeasured; short loopback probes are not substitutes.
+
+## Clean local qualification (2026-11-30; verified 2026-12-01)
+
+All nine gates passed: `check` (including Loom and Rust/C/C++11/Go/C# consumers),
+`go-race`, `msrv`, `fuzz-build`, `fuzz-asan`, `miri`, `supply-chain`, `package`, and
+`package-smoke`. ASan covered six short campaigns; Miri covered core/protocol only.
+MSRV was Rust 1.85. Main/fuzz dependency graphs and the vendored Snow/KCP upstream
+identities passed the existing audit policy. No advisory waiver was added.
+
+- Run ID: `f6a30812-5640-4ab2-a779-175a4ba2644e` (local UUID, not a GitHub run).
+- Source SHA256: `1ed38d1e7c80d437fdd6c34d0391182d7438c3fb9eb955709aab0e424657436d`.
+- Root lock SHA256: `7540aa9664b51547c92e3c151ff4def33fe1dacaa2547e4b33b94440346cff41`.
+- SDK archive SHA256: `ba9675479da16d427e0cb24b36d7ccdbb97257bf38c6bac9b8ff44479fffb82e`.
+- SDK manifest SHA256: `dba87fed6073f1f25c34c22de5d1a5f67c17a2579f125fc8eb4c3a4d610ecd80`.
+
+All reports have identical clean before/after identities and a common run ID. Log and
+environment hashes were rechecked, and package/package-smoke bind the same SDK.
+Original reports: `target/release-evidence/20261130-c053533-clean-retry1/`.
+The copied SDK, reports and checksum inventory are retained locally under
+`target/release-candidates/20261130-c053533/`; these ignored files are not a permanent
+Release archive. The earlier memory-limited failure remains separately recorded in
+`target/release-evidence/20261130-c053533-clean/` and was not rewritten as a pass.
+
+GitHub push/qualification run queries returned HTTP 403 during the 2026-12-01 check;
+remote status could not be established. An empty commit-status list does not establish
+Actions success or absence. No hosted workflow, approval configuration, tag, Release,
+target weak-network injection or long soak was initiated by this verification.
 
 ## Ordinary CI verification (2026-11-25)
 
