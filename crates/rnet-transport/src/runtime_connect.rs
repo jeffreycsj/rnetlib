@@ -3,6 +3,7 @@
 use crate::address::resolve_host;
 use crate::config::EndpointConfig;
 use crate::runtime::NetworkRuntime;
+use crate::PreparedEndpoint;
 use rnet_core::{ErrorCode, Handle, Result, RnetError, Transport};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -17,6 +18,16 @@ impl NetworkRuntime {
     /// UDP/KCP setup retries run asynchronously after resolution. Success is an endpoint, not
     /// completed authentication; see [`Self::connect`] for session events and trust requirements.
     pub fn connect_host(&self, config: crate::config::HostClientConfig) -> Result<Handle> {
+        self.prepare_connect_host(config)?.start()
+    }
+
+    /// Resolve and connect without starting authentication or publishing endpoint events.
+    /// The facade registers protocol state before consuming the returned start gate.
+    #[doc(hidden)]
+    pub fn prepare_connect_host(
+        &self,
+        config: crate::config::HostClientConfig,
+    ) -> Result<PreparedEndpoint<'_>> {
         if config.host.is_empty() || config.port == 0 {
             return Err(RnetError::new(
                 ErrorCode::InvalidArgument,
@@ -25,21 +36,33 @@ impl NetworkRuntime {
         }
         self.validate_join_payload(&config.join_payload)?;
         let operation_started = Instant::now();
-        let addresses = resolve_host(&config.host, config.port, self.shared.config.dns_timeout)?;
+        let mut addresses =
+            resolve_host(&config.host, config.port, self.shared.config.dns_timeout)?;
+        if let Some(bind) = config.bind_addr {
+            addresses.retain(|remote| remote.is_ipv4() == bind.is_ipv4());
+            if addresses.is_empty() {
+                return Err(RnetError::new(
+                    ErrorCode::InvalidArgument,
+                    "no resolved address matches local bind family",
+                ));
+            }
+        }
 
         if config.transport != Transport::Tcp {
             let first = addresses[0];
             let remaining = addresses.iter().copied().skip(1).collect();
             let endpoint_config: EndpointConfig = crate::config::ClientConfig {
                 transport: config.transport,
-                bind_addr: Some(SocketAddr::new(
-                    if first.is_ipv4() {
-                        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-                    } else {
-                        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-                    },
-                    0,
-                )),
+                bind_addr: config.bind_addr.or_else(|| {
+                    Some(SocketAddr::new(
+                        if first.is_ipv4() {
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                        } else {
+                            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                        },
+                        0,
+                    ))
+                }),
                 remote_addr: first,
                 join_payload: config.join_payload,
             }
@@ -55,6 +78,7 @@ impl NetworkRuntime {
             .saturating_add(self.shared.config.connect_timeout);
         self.connect_tcp_candidates(
             addresses,
+            config.bind_addr,
             &config.join_payload,
             operation_started,
             total_timeout,
@@ -75,12 +99,15 @@ impl NetworkRuntime {
             )
         })?;
         if config.transport == Transport::Tcp {
-            return self.connect_tcp_candidates(
-                config.remote_addrs,
-                &config.join_payload,
-                Instant::now(),
-                self.shared.config.connect_timeout,
-            );
+            return self
+                .connect_tcp_candidates(
+                    config.remote_addrs,
+                    None,
+                    &config.join_payload,
+                    Instant::now(),
+                    self.shared.config.connect_timeout,
+                )?
+                .start();
         }
         let remaining = config.remote_addrs.into_iter().skip(1).collect();
         let endpoint_config: EndpointConfig = crate::config::ClientConfig {
@@ -98,7 +125,8 @@ impl NetworkRuntime {
         }
         .into();
         let security = endpoint_config.security.clone();
-        self.open_adaptive_datagram_candidates(endpoint_config, security, remaining)
+        self.open_adaptive_datagram_candidates(endpoint_config, security, remaining)?
+            .start()
     }
 
     fn validate_join_payload(&self, payload: &[u8]) -> Result<()> {
@@ -114,10 +142,11 @@ impl NetworkRuntime {
     fn connect_tcp_candidates(
         &self,
         addresses: Vec<SocketAddr>,
+        bind_addr: Option<SocketAddr>,
         join_payload: &[u8],
         started: Instant,
         total_timeout: Duration,
-    ) -> Result<Handle> {
+    ) -> Result<PreparedEndpoint<'_>> {
         let mut last_error = None;
         for remote_addr in addresses {
             let remaining = total_timeout.saturating_sub(started.elapsed());
@@ -130,7 +159,7 @@ impl NetworkRuntime {
             let attempt_timeout = remaining.min(self.shared.config.connect_timeout);
             let endpoint_config: EndpointConfig = crate::config::ClientConfig {
                 transport: Transport::Tcp,
-                bind_addr: None,
+                bind_addr,
                 remote_addr,
                 join_payload: join_payload.to_vec(),
             }

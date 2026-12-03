@@ -53,17 +53,28 @@ impl GameRuntime {
             Instant::now(),
         )
         .expect("validated heartbeat policy");
-        self.heartbeat_trackers
+        let next = tracker.next_deadline(Instant::now());
+        let mut trackers = self
+            .heartbeat_trackers
             .lock()
-            .expect("heartbeat table poisoned")
-            .insert(session, tracker);
+            .expect("heartbeat table poisoned");
+        trackers.insert(session, tracker);
+        self.heartbeat_due
+            .lock()
+            .expect("heartbeat timers poisoned")
+            .set(session, next);
     }
 
     pub(crate) fn forget_session(&self, session: Handle) {
-        self.heartbeat_trackers
+        let mut trackers = self
+            .heartbeat_trackers
             .lock()
-            .expect("heartbeat table poisoned")
-            .remove(&session);
+            .expect("heartbeat table poisoned");
+        trackers.remove(&session);
+        self.heartbeat_due
+            .lock()
+            .expect("heartbeat timers poisoned")
+            .set(session, None);
     }
 
     pub(crate) fn handle_heartbeat_event(&self, event: &Event) -> Result<Option<crate::GameEvent>> {
@@ -97,23 +108,17 @@ impl GameRuntime {
                     // A locally closed session may still have an authenticated control queued.
                     None => return Ok(None),
                 }
-                let ack = encode_heartbeat(
-                    HeartbeatPacket {
-                        kind: HeartbeatKind::Ack,
-                        challenge: packet.challenge,
-                    },
-                    self.maximum_envelope_len,
-                )?;
-                // A full bounded queue may drop this reply; the probing peer will time out.
-                // Transport send failures are not malformed peer input.
-                if self.network.send_game_control(event.session, &ack).is_ok() {
-                    self.heartbeat_metrics
-                        .replies_sent
-                        .fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.heartbeat_metrics
-                        .reply_send_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                let mut trackers = self
+                    .heartbeat_trackers
+                    .lock()
+                    .expect("heartbeat table poisoned");
+                if let Some(tracker) = trackers.get_mut(&event.session) {
+                    tracker.queue_reply(packet.challenge);
+                    self.try_heartbeat_reply(event.session, tracker);
+                    self.heartbeat_due
+                        .lock()
+                        .expect("heartbeat timers poisoned")
+                        .set(event.session, tracker.next_deadline(Instant::now()));
                 }
             }
             HeartbeatKind::Ack => {
@@ -126,7 +131,13 @@ impl GameRuntime {
                     .expect("heartbeat table poisoned")
                     .get_mut(&event.session)
                     .map(|tracker| {
-                        tracker.accept_ack(packet.challenge, event.queued_at, Instant::now())
+                        let now = Instant::now();
+                        let sample = tracker.accept_ack(packet.challenge, event.queued_at, now);
+                        self.heartbeat_due
+                            .lock()
+                            .expect("heartbeat timers poisoned")
+                            .set(event.session, tracker.next_deadline(now));
+                        sample
                     });
                 match accepted {
                     Some(Some(sample)) => {
@@ -161,6 +172,32 @@ impl GameRuntime {
         Ok(None)
     }
 
+    fn try_heartbeat_reply(&self, session: Handle, tracker: &mut HeartbeatTracker) {
+        let result = tracker.try_reply(|challenge| {
+            let ack = encode_heartbeat(
+                HeartbeatPacket {
+                    kind: HeartbeatKind::Ack,
+                    challenge,
+                },
+                self.maximum_envelope_len,
+            )?;
+            self.network.send_game_control(session, &ack)
+        });
+        match result {
+            Ok(true) => {
+                self.heartbeat_metrics
+                    .replies_sent
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(_) => {
+                self.heartbeat_metrics
+                    .reply_send_failures
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub(crate) fn drive_heartbeats(&self) {
         let now = Instant::now();
         let random = SystemRandom::new();
@@ -169,7 +206,15 @@ impl GameRuntime {
             .heartbeat_trackers
             .lock()
             .expect("heartbeat table poisoned");
-        for (&session, tracker) in trackers.iter_mut() {
+        let due = self
+            .heartbeat_due
+            .lock()
+            .expect("heartbeat timers poisoned")
+            .pop_due(now);
+        for session in due {
+            let Some(tracker) = trackers.get_mut(&session) else {
+                continue;
+            };
             // Allow one poll tick for a timely acknowledgement that I/O enqueued concurrently
             // with the empty-queue check. The packet's recorded arrival time still decides
             // whether it met the configured deadline.
@@ -183,7 +228,12 @@ impl GameRuntime {
                 close.push((session, ErrorCode::Timeout));
                 continue;
             }
+            self.try_heartbeat_reply(session, tracker);
             if !tracker.should_probe(now) {
+                self.heartbeat_due
+                    .lock()
+                    .expect("heartbeat timers poisoned")
+                    .set(session, tracker.next_deadline(now));
                 continue;
             }
             let mut challenge = [0_u8; 8];
@@ -217,6 +267,10 @@ impl GameRuntime {
                     .probe_send_failures
                     .fetch_add(1, Ordering::Relaxed);
             }
+            self.heartbeat_due
+                .lock()
+                .expect("heartbeat timers poisoned")
+                .set(session, tracker.next_deadline(now));
         }
         // Session cleanup can revisit this table, so perform it only after releasing its lock.
         drop(trackers);

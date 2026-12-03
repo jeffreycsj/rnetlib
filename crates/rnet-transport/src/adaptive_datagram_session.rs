@@ -31,7 +31,7 @@ pub(crate) async fn handle_established(
     transport: &mut DatagramTransport,
     controller: &mut SecurityController,
     record: Record,
-) -> Result<()> {
+) -> Result<bool> {
     if !session_active(shared, session) || record.epoch != controller.epoch() {
         return protocol("invalid security epoch");
     }
@@ -42,12 +42,12 @@ pub(crate) async fn handle_established(
         RecordKind::Protected => decrypt(transport, &record, shared.config.max_body_len + 64)?,
         _ => return protocol("record mode mismatch"),
     };
+    let advances_control = message.kind == ProtectedKind::Control
+        || (message.kind == ProtectedKind::AuthAck && !controller.is_transitioning());
     match message.kind {
         ProtectedKind::Data => {
-            if record.kind == RecordKind::Protected && controller.mode() != SecurityMode::Encrypted
-            {
-                return protocol("encrypted data received while plaintext mode is active");
-            }
+            // A pre-downgrade queue may retain confidentiality in plaintext mode.
+            // The outer gate continues rejecting PlainData while encryption is required.
             let frame = decode_datagram(&message.payload, shared.config.max_body_len)?;
             shared
                 .metrics
@@ -120,6 +120,7 @@ pub(crate) async fn handle_established(
             apply(transport, transition.after_response);
             if !controller.is_transitioning() {
                 if let Some(operation) = operation {
+                    crate::security_state::commit(shared, session, controller.mode(), operation);
                     try_push_session_event(
                         shared,
                         security_changed_event(
@@ -136,7 +137,7 @@ pub(crate) async fn handle_established(
         ProtectedKind::AuthAck if message.payload.is_empty() => {}
         _ => return protocol("unexpected protected message"),
     }
-    Ok(())
+    Ok(advances_control)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -17,7 +17,7 @@
 - 本轮观测切片：在游戏层暴露无玩家标签的累计心跳计数（探测/回执发送、发送失败、匹配/拒绝回执、限流、超时）和 RTT P50/P90/P95/P99/P99.9 快照，并追加到 Prometheus 输出；另提供独立的 RTT 窗口轮转快照，供短时异常排查。只有匹配且未超时的认证回执进入 RTT 分布；空样本为零，计数不因会话关闭清空，窗口轮转不清累计分布。该切片不声称具备丢包率或链路质量等级。
 - 已实现 TCP/UDP/KCP 共用的有界 `LatestOnly` 游戏层待发队列：按 session+key 合并、轮转背压键、关闭清理、分原因计数，`poll` 自动非阻塞冲刷；TCP/KCP 在 I/O worker 取走前还可替换传输待发槽，进入 socket 写入或 KCP 缓存后不可撤回。单实例恢复票据、业务重授权、旧→新句柄事件及恢复计数器已落地；wire v4 恢复只有在 SELECT/ACK/READY 完成后才撤销旧句柄，协商失败保留仍存活的旧会话。跨实例/滚动重启恢复按当前范围明确不支持。
 - 密钥、鉴权事件、加入配置和恢复身份/票据的默认 `Debug` 输出已脱敏；游戏层在消费鉴权与控制事件后擦除原始事件缓冲，恢复注册表在释放身份副本时擦除其内容。调用方主动提取的业务凭据仍由调用方负责保密。
-- Rust 游戏门面已有可选的异步有界结构化诊断日志，覆盖加入/恢复/关闭/安全/质量及带 correlation ID 的延后发送失败，支持 logger 自身异常计数和 Prometheus；高频成功业务消息不逐条记录。现行游戏 C ABI 与 C++11/Go 门面已覆盖精确/范围业务版本监听连接、授权、普通/高级发送、`LatestOnly`、轮询、关闭、rekey、服务端加密切换、单实例票据恢复、时钟/质量/队列快照和无玩家标签的 Prometheus 文本；统一游戏配置可调实时/优先级队列预算，不再保留 V2 配置入口。显式 `flush_realtime` 和 `send_latest_with_tick` 仅 Rust 提供；C/C++11/Go/C# 的 LatestOnly 发送不带 envelope tick，依赖 game poll 自动冲刷。按 endpoint/玩家拆分 Prometheus 指标因高基数风险不提供，单玩家诊断使用 session 查询。
+- Rust 游戏门面已有可选的异步有界结构化诊断日志，覆盖加入/恢复/关闭/安全/质量及带 correlation ID 的延后发送失败，支持 logger 自身异常计数和 Prometheus；高频成功业务消息不逐条记录。现行游戏 C ABI 与 C++11/Go 门面已覆盖精确/范围业务版本监听连接、授权、普通/高级发送、`LatestOnly`、轮询、关闭、rekey、服务端加密切换、单实例票据恢复、时钟/质量/队列快照和无玩家标签的 Prometheus 文本；统一游戏配置可调实时/优先级队列预算，不再保留 V2 配置入口。Rust、C、C++11、Go、C# 均提供显式 realtime 冲刷和带 tick 的 LatestOnly 发送；game poll 也自动冲刷。按 endpoint/玩家拆分 Prometheus 指标因高基数风险不提供，单玩家诊断使用 session 查询。
 - KCP 旧崩溃样本已回归；全部六个 target 已完成固定 nightly 下的短时
   AddressSanitizer 覆盖引导 fuzz，并将新发现的恶意 ACK 样本固化为回归；纯
   `rnet-core`/`rnet-protocol` 测试也已通过 Miri。长时间 fuzz 与目标环境长稳压测仍未完成。

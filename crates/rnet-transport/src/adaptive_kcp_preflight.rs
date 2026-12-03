@@ -77,6 +77,9 @@ pub(crate) async fn handle_preflight(
         }) if matches!(security, EndpointSecurity::AdaptiveClient { .. })
             && remote == Some(peer) =>
         {
+            if !wire.accept_kcp_challenge(peer, conv, server_cookie) {
+                return Ok(true);
+            }
             socket
                 .send_to(&encode_hello(conv, server_cookie), peer)
                 .await?;
@@ -138,6 +141,9 @@ mod tests {
                 (&server, encode_hello(37, &[])),
                 (&client, encode_challenge(37, &cookie.issue(peer))),
             ] {
+                if matches!(security, EndpointSecurity::AdaptiveClient { .. }) {
+                    wire.prepare_kcp_preflight(peer, 37).unwrap();
+                }
                 let result = handle_preflight(
                     &runtime.shared,
                     &socket,

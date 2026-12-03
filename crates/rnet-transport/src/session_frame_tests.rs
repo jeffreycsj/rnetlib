@@ -72,7 +72,7 @@ fn old_frames_are_rejected_without_disabling_the_listener_on_all_transports_and_
             let (server, client) = connect(&runtime, listener, transport);
             let errors_before = runtime.metrics_snapshot().protocol_errors;
             runtime
-                .enqueue_encoded(client, old.clone(), OutboundKind::Data)
+                .enqueue_encoded(client, old.clone(), OutboundKind::Data, false)
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut closed = false;

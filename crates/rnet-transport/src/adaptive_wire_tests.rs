@@ -129,9 +129,11 @@ async fn kcp_wire_enforces_the_runtime_unacknowledged_byte_budget() {
     wire.authorize_peer(peer, 7).unwrap();
     let record = Record::new(RecordKind::Handshake, 0, &vec![3_u8; 400]);
 
-    wire.send(&socket, peer, &record, 1024).await.unwrap();
+    wire.send(&socket, peer, &record, 1024, false)
+        .await
+        .unwrap();
     let error = wire
-        .send(&socket, peer, &record, 1024)
+        .send(&socket, peer, &record, 1024, false)
         .await
         .expect_err("runtime KCP budget must apply across queued records");
 
@@ -154,6 +156,7 @@ async fn kcp_telemetry_is_removed_with_peer_and_endpoint() {
             peer,
             &Record::new(RecordKind::Handshake, 0, b"data"),
             1200,
+            false,
         )
         .await
         .unwrap();
@@ -192,4 +195,196 @@ fn removing_a_peer_releases_every_wire_allocation() {
     assert!(!wire.engines.contains_key(&peer));
     assert!(!wire.pending.contains_key(&peer));
     assert!(!wire.seen.contains_key(&peer));
+}
+
+#[tokio::test]
+async fn invalid_input_does_not_poison_the_last_control_response_cache() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = receiver.local_addr().unwrap();
+    let mut wire = DatagramWire::new(Transport::Udp, 1200, 8);
+    wire.begin_input(peer, b"authenticated request");
+    wire.send_response(
+        &socket,
+        peer,
+        &Record::new(RecordKind::Protected, 1, b"cached ciphertext"),
+        128,
+    )
+    .await
+    .unwrap();
+    wire.end_input(true);
+    wire.send_reliable(
+        &socket,
+        peer,
+        &Record::new(RecordKind::Protected, 1, b"pending transition"),
+        128,
+    )
+    .await
+    .unwrap();
+    wire.begin_input(peer, b"invalid or unrelated traffic");
+    wire.end_input(false);
+    assert_eq!(wire.pending.len(), 1);
+    let (duplicate, response) = wire.begin_input(peer, b"authenticated request");
+    assert!(
+        duplicate,
+        "invalid input evicted authenticated duplicate cache"
+    );
+    assert!(response.is_some());
+}
+
+#[test]
+fn partially_invalid_kcp_packet_cannot_leak_runtime_byte_reservations() {
+    let peer = SocketAddr::from(([127, 0, 0, 1], 7111));
+    let mut wire = DatagramWire::new(Transport::Kcp, 1200, 8);
+    wire.authorize_peer(peer, 37).unwrap();
+    wire.queue_kcp(peer, b"data", false).unwrap();
+    wire.engines.get_mut(&peer).unwrap().update(0, &mut |_| {});
+    assert!(wire.kcp_queued_bytes > 0);
+    let mut ack = vec![0u8; 24];
+    ack[..4].copy_from_slice(&37u32.to_le_bytes());
+    ack[4] = 82;
+    ack[6..8].copy_from_slice(&128u16.to_le_bytes());
+    ack[16..20].copy_from_slice(&1u32.to_le_bytes());
+    let mut bad = ack.clone();
+    bad[..4].copy_from_slice(&38u32.to_le_bytes());
+    ack.extend(bad);
+    assert!(wire.receive(peer, &ack).is_err());
+    assert_eq!(
+        wire.kcp_queued_bytes,
+        wire.engines.get(&peer).unwrap().queued_bytes()
+    );
+    wire.remove_peer(peer);
+    assert_eq!(wire.kcp_queued_bytes, 0);
+}
+
+#[test]
+fn kcp_repeated_wakeups_keep_one_deadline_and_cannot_postpone_due_work() {
+    let mut wire = DatagramWire::new(Transport::Kcp, 1200, 8);
+    let peer = SocketAddr::from(([127, 0, 0, 1], 7112));
+    wire.schedule_update(peer, 10);
+    for deadline in 11..10_000 {
+        wire.schedule_update(peer, deadline);
+    }
+    assert_eq!(
+        wire.scheduled_updates[&peer], 10,
+        "input cannot postpone an earlier scheduled flush"
+    );
+    assert_eq!(
+        wire.update_deadlines.len(),
+        1,
+        "one peer grew the timer heap"
+    );
+    wire.schedule_update(peer, 2);
+    assert_eq!(wire.scheduled_updates[&peer], 2);
+    assert_eq!(wire.update_deadlines.len(), 1);
+    wire.remove_peer(peer);
+    assert!(
+        wire.update_deadlines.is_empty(),
+        "retired peers leave no stale deadlines"
+    );
+}
+
+#[test]
+fn kcp_idle_engines_leave_update_schedule() {
+    let runtime = crate::NetworkRuntime::new(crate::RuntimeConfig {
+        worker_threads: 1,
+        ..crate::RuntimeConfig::production()
+    })
+    .unwrap();
+    runtime.runtime.block_on(async {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut wire = DatagramWire::new(Transport::Kcp, 1200, 1024);
+        for port in 10000..11024 {
+            let peer = SocketAddr::from(([127, 0, 0, 1], port));
+            wire.authorize_peer(peer, u32::from(port)).unwrap();
+            wire.engine(peer).unwrap();
+            wire.schedule_update(peer, 0);
+        }
+        for _ in 0..4 {
+            assert!(wire.flush(&socket, &runtime.shared).await.is_empty());
+        }
+        assert!(
+            wire.scheduled_updates.is_empty(),
+            "1024 idle engines still wake every 10ms"
+        );
+        assert!(wire.update_deadlines.is_empty());
+    });
+    runtime.stop(Duration::ZERO).unwrap();
+}
+
+#[test]
+fn kcp_bounded_batches_catch_up_2048_active_peers() {
+    let runtime = crate::NetworkRuntime::new(crate::RuntimeConfig {
+        worker_threads: 1,
+        ..crate::RuntimeConfig::production()
+    })
+    .unwrap();
+    runtime.runtime.block_on(async {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for count in [128, 512, 1024, 2048] {
+            let mut wire = DatagramWire::new(Transport::Kcp, 1200, count);
+            for port in 12000..12000 + count as u16 {
+                let peer = SocketAddr::from(([127, 0, 0, 1], port));
+                wire.authorize_peer(peer, u32::from(port)).unwrap();
+                wire.queue_kcp(peer, b"one scheduled frame", false).unwrap();
+                wire.schedule_update(peer, 0);
+            }
+            let started = std::time::Instant::now();
+            for batch in 0..count.div_ceil(super::MAX_KCP_UPDATES_PER_FLUSH) {
+                assert!(wire.next_kcp_deadline().unwrap() <= tokio::time::Instant::now());
+                assert!(wire.flush(&socket, &runtime.shared).await.is_empty());
+                let emitted = wire
+                    .engines
+                    .values()
+                    .filter(|engine| engine.retransmission_snapshot().segments_sent != 0)
+                    .count();
+                assert_eq!(
+                    emitted,
+                    ((batch + 1) * super::MAX_KCP_UPDATES_PER_FLUSH).min(count)
+                );
+                tokio::task::yield_now().await;
+            }
+            eprintln!(
+                "KCP short scheduling probe: peers={count} first-send-us={} retained-deadlines={}",
+                started.elapsed().as_micros(),
+                wire.update_deadlines.len()
+            );
+            assert_eq!(wire.update_deadlines.len(), count);
+        }
+    });
+    runtime.stop(Duration::ZERO).unwrap();
+}
+
+#[test]
+fn deferred_controls_bypass_blocked_data_with_a_bounded_service_share() {
+    use crate::state::{ByteBudget, Outbound, OutboundKind};
+    use bytes::Bytes;
+    use std::collections::VecDeque;
+    let mut wire = DatagramWire::new(Transport::Kcp, 1200, 8);
+    let peer = "127.0.0.1:9876".parse().unwrap();
+    let budget = ByteBudget::new(4096);
+    let mut queue = VecDeque::from([
+        Outbound::new(Bytes::from_static(b"data-first")),
+        Outbound::new(Bytes::from_static(b"data-second")),
+    ]);
+    for id in 0..16 {
+        queue.push_back(
+            Outbound::with_game_control(Bytes::from(vec![id]), &budget, &budget).unwrap(),
+        );
+    }
+    for id in 0..8 {
+        let control = wire.pop_deferred(peer, &mut queue).unwrap();
+        assert_eq!(control.kind, OutboundKind::GameControl);
+        assert_eq!(control.bytes.as_ref(), &[id]);
+    }
+    let data = wire.pop_deferred(peer, &mut queue).unwrap();
+    assert_eq!(data.bytes.as_ref(), b"data-first");
+    // A failed data send keeps its own FIFO head, while the next control still progresses.
+    queue.push_front(data);
+    assert_eq!(
+        wire.pop_deferred(peer, &mut queue).unwrap().bytes.as_ref(),
+        &[8]
+    );
+    wire.remove_peer(peer);
+    assert!(wire.deferred_control_burst.is_empty());
 }

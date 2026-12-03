@@ -36,6 +36,8 @@ impl CipherState {
     ) -> Result<usize, Error> {
         if !self.has_key {
             return Err(StateProblem::MissingKeyMaterial.into());
+        } else if out.len() < plaintext.len() + TAGLEN {
+            return Err(Error::Input);
         }
 
         validate_nonce(self.n)?;
@@ -68,14 +70,6 @@ impl CipherState {
         self.n += 1;
 
         Ok(len)
-    }
-
-    pub fn encrypt(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.encrypt_ad(&[0_u8; 0], plaintext, out)
-    }
-
-    pub fn decrypt(&mut self, ciphertext: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.decrypt_ad(&[0_u8; 0], ciphertext, out)
     }
 
     pub fn rekey(&mut self) {
@@ -138,6 +132,8 @@ impl StatelessCipherState {
     ) -> Result<usize, Error> {
         if !self.has_key {
             return Err(StateProblem::MissingKeyMaterial.into());
+        } else if out.len() < plaintext.len() + TAGLEN {
+            return Err(Error::Input);
         }
 
         validate_nonce(nonce)?;
@@ -163,14 +159,6 @@ impl StatelessCipherState {
         validate_nonce(nonce)?;
 
         self.cipher.decrypt(nonce, authtext, ciphertext, out)
-    }
-
-    pub fn encrypt(&self, nonce: u64, plaintext: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.encrypt_ad(nonce, &[], plaintext, out)
-    }
-
-    pub fn decrypt(&self, nonce: u64, ciphertext: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.decrypt_ad(nonce, &[], ciphertext, out)
     }
 
     pub fn rekey(&mut self) {

@@ -11,17 +11,18 @@ import (
 	"runtime/cgo"
 	"sync"
 	"time"
-	"unsafe"
 )
 
 // Runtime owns a native transport runtime shared by listeners and outbound connections.
 // Do not copy it after use. Close explicitly; there is no finalizer. Use GameRuntime
 // for game negotiation, heartbeats and recovery. Quiesce callers before shutdown.
 type Runtime struct {
-	mu      sync.RWMutex
-	handle  C.rnet_runtime_t
-	stopped bool
-	logger  cgo.Handle
+	mu       sync.RWMutex
+	handle   C.rnet_runtime_t
+	stopped  bool
+	closing  bool
+	verifier cgo.Handle
+	logger   cgo.Handle
 }
 
 // NewRuntime creates a transport runtime with zero or one configuration.
@@ -65,6 +66,8 @@ func NewRuntimeWithConfig(config Config) (*Runtime, error) {
 	native.handshake_rate_per_ip = C.uint32_t(config.HandshakeRatePerIP)
 	native.handshake_burst_per_ip = C.uint32_t(config.HandshakeBurstPerIP)
 	native.ipv6_admission_prefix_bits = C.uint32_t(config.IPv6AdmissionPrefixBits)
+	native.tcp_write_timeout_ms = C.uint64_t(max(config.TCPWriteTimeout.Milliseconds(), 0))
+	native.tcp_idle_timeout_ms = C.uint64_t(max(config.TCPIdleTimeout.Milliseconds(), 0))
 	native.handshake_timeout_ms = C.uint64_t(max(config.HandshakeTimeout.Milliseconds(), 0))
 	native.connect_timeout_ms = C.uint64_t(max(config.ConnectTimeout.Milliseconds(), 0))
 	native.dns_timeout_ms = C.uint64_t(max(config.DNSTimeout.Milliseconds(), 0))
@@ -81,36 +84,30 @@ func NewRuntimeWithConfig(config Config) (*Runtime, error) {
 	}
 	native.rekey_after_ms = C.uint64_t(max(config.RekeyAfter.Milliseconds(), 0))
 	native.rekey_after_bytes = C.uint64_t(config.RekeyAfterBytes)
+	privateKey, serverKey, verifier, err := clientTrust(config.ClientSecurity)
+	if err != nil {
+		return nil, err
+	}
 	var handle C.rnet_runtime_t
 	var loggerHandle cgo.Handle
 	if config.Logger != nil {
 		loggerHandle = cgo.NewHandle(config.Logger)
 	}
-	var privateKey *C.uint8_t
-	var serverKey *C.uint8_t
-	if config.ClientSecurity != nil {
-		security := config.ClientSecurity
-		if len(security.ExpectedServerPublicKey) != 32 {
-			if loggerHandle != 0 {
-				loggerHandle.Delete()
-			}
-			return nil, fmt.Errorf("rnet: expected server public key must contain 32 bytes")
-		}
-		privateKey = (*C.uint8_t)(unsafe.Pointer(&security.LocalKey.Private[0]))
-		serverKey = bytePointer(security.ExpectedServerPublicKey)
-	}
 	createStatus := C.rnet_go_runtime_create(
-		&native, privateKey, serverKey, C.uintptr_t(loggerHandle),
+		&native, privateKey, serverKey, C.uintptr_t(verifier), C.uintptr_t(loggerHandle),
 		C.uint32_t(config.MinLogLevel), &handle,
 	)
 	runtime.KeepAlive(config.ClientSecurity)
 	if err := statusError(createStatus); err != nil {
+		if verifier != 0 {
+			verifier.Delete()
+		}
 		if loggerHandle != 0 {
 			loggerHandle.Delete()
 		}
 		return nil, err
 	}
-	return &Runtime{handle: handle, logger: loggerHandle}, nil
+	return &Runtime{handle: handle, verifier: verifier, logger: loggerHandle}, nil
 }
 
 // Stop requests worker shutdown; it does not free the runtime. timeout is truncated
@@ -150,14 +147,31 @@ func (r *Runtime) Close() error {
 		return err
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.closing {
+		r.mu.Unlock()
+		return StatusError{Code: int32(C.RNET_E_WOULD_BLOCK), Message: "runtime is closing"}
+	}
 	if r.handle == 0 {
+		r.mu.Unlock()
 		return nil
 	}
-	if err := statusError(C.rnet_runtime_destroy(r.handle)); err != nil {
+	handle := r.handle
+	r.handle, r.closing = 0, true
+	r.mu.Unlock()
+	// Native teardown can join a callback that queries this wrapper.
+	err := statusError(C.rnet_runtime_destroy(handle))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closing = false
+	if err != nil {
+		r.handle = handle
 		return err
 	}
-	r.handle = 0
+	if r.verifier != 0 {
+		r.verifier.Delete()
+		r.verifier = 0
+	}
+
 	if r.logger != 0 {
 		r.logger.Delete()
 		r.logger = 0

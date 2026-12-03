@@ -40,8 +40,14 @@ impl GameRuntime {
         let _guard = self.poll_guard.lock().expect("game poll lock poisoned");
         self.reap_closed_endpoints();
         self.maybe_log_metrics();
-        self.flush_scheduled_inner(self.scheduled_flush_batch);
-        self.flush_realtime_inner(self.realtime_flush_batch);
+        let mut flushed = false;
+        let mut flush_business = || {
+            if !flushed {
+                self.flush_scheduled_inner(self.scheduled_flush_batch);
+                self.flush_realtime_inner(self.realtime_flush_batch);
+                flushed = true;
+            }
+        };
         let mut carried = Vec::new();
         {
             let mut range = self.range.lock().expect("range state poisoned");
@@ -56,6 +62,8 @@ impl GameRuntime {
             self.drive_heartbeats();
             self.drive_clock_sync();
             self.drive_range_negotiation();
+            flush_business();
+            self.publish_staging_writable(&mut carried, capacity);
             return carried;
         }
         let deadline = Instant::now().checked_add(timeout);
@@ -71,6 +79,8 @@ impl GameRuntime {
                 self.drive_heartbeats();
                 self.drive_clock_sync();
                 self.drive_range_negotiation();
+                flush_business();
+                self.publish_staging_writable(&mut output, capacity);
                 if !output.is_empty() {
                     return output;
                 }
@@ -83,19 +93,32 @@ impl GameRuntime {
             self.drive_heartbeats();
             self.drive_clock_sync();
             self.drive_range_negotiation();
+            flush_business();
+            self.publish_staging_writable(&mut output, capacity);
+            if !output.is_empty() {
+                return output;
+            }
             let remaining = deadline
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or(timeout);
-            let wait = if self
-                .heartbeat_trackers
+            let next_heartbeat = self
+                .heartbeat_due
                 .lock()
-                .expect("heartbeat table poisoned")
-                .is_empty()
-            {
-                remaining
-            } else {
-                remaining.min(Duration::from_millis(50))
-            };
+                .expect("heartbeat timers poisoned")
+                .next();
+            let next_clock = self.clock_due.lock().expect("clock timers poisoned").next();
+            let next_range = self
+                .range
+                .lock()
+                .expect("range state poisoned")
+                .next_deadline();
+            let wait = [next_heartbeat, next_clock, next_range]
+                .into_iter()
+                .flatten()
+                .min()
+                .map_or(remaining, |next| {
+                    remaining.min(next.saturating_duration_since(Instant::now()))
+                });
             let events = self.poll_network_with_budget(
                 capacity.min(MAX_INTERNAL_EVENTS_PER_POLL - internal_events),
                 wait,
@@ -107,6 +130,8 @@ impl GameRuntime {
             self.drive_heartbeats();
             self.drive_clock_sync();
             self.drive_range_negotiation();
+            flush_business();
+            self.publish_staging_writable(&mut output, capacity);
             if !output.is_empty()
                 || timeout.is_zero()
                 || deadline.is_some_and(|deadline| Instant::now() >= deadline)

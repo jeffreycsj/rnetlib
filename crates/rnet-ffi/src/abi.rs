@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 /// Exact SDK/native ABI layout identifier, not the application protocol version.
-pub const RNET_ABI_VERSION: u32 = 4;
+pub const RNET_ABI_VERSION: u32 = 5;
 /// Success; no local library error.
 pub const RNET_OK: i32 = 0;
 const _: () = assert!(RNET_OK == ErrorCode::Ok as i32);
@@ -203,6 +203,8 @@ pub struct RnetClientSecurity {
     /// Exactly 32 pinned public-key bytes when verify_server is NULL; otherwise ignored.
     pub expected_server_public_key: RnetSlice,
     /// Optional server-key trust callback; overrides the exact public-key pin.
+    /// May run concurrently; return promptly, do not unwind or wait for poll, and never
+    /// call runtime stop/destroy from this callback. Nonzero accepts; zero rejects.
     pub verify_server: Option<
         unsafe extern "C" fn(
             user_data: *mut c_void,

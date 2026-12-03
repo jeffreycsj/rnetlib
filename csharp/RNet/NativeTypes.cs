@@ -15,6 +15,8 @@ internal static unsafe partial class Native
         public ulong RealtimeBytes, RealtimeSessionBytes, RealtimeKeys, RealtimeBatch;
         public ulong ScheduledBytes, ScheduledSessionBytes, ScheduledMessages, ScheduledBatch;
         public Logger* Logger;
+        public ulong ResumeTicketTtlMs, MaxResumeTickets;
+        public QualityPolicy* Policy;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct NetworkConfig {
@@ -28,6 +30,26 @@ internal static unsafe partial class Native
         public uint TcpNoDelay;
         public ulong TcpSendBuffer, TcpReceiveBuffer;
         public uint MaxEndpoints, MaxPendingHandshakes;
+        public ulong TcpWriteTimeoutMs, TcpIdleTimeoutMs;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct QualityPolicy {
+        public uint Size, Abi;
+        public ulong MinimumRTTSamples;
+        public uint MinimumUDPPackets;
+        public uint MinimumKCPSegments;
+        public ulong ExcellentRTTUs;
+        public ulong GoodRTTUs;
+        public ulong FairRTTUs;
+        public ulong ExcellentJitterUs;
+        public ulong GoodJitterUs;
+        public ulong FairJitterUs;
+        public uint ExcellentUDPLossPerMille;
+        public uint GoodUDPLossPerMille;
+        public uint FairUDPLossPerMille;
+        public uint ExcellentKCPRetransmissionPerMille;
+        public uint GoodKCPRetransmissionPerMille;
+        public uint FairKCPRetransmissionPerMille;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct Security { public uint Size, Abi; public Slice PrivateKey, ExpectedKey; public nint Verify, UserData; }
@@ -45,6 +67,7 @@ internal static unsafe partial class Native
         public Slice Host; public ushort Port, Reserved2; public Slice Ticket;
         public ulong ProtocolId; public uint MinVersion, MaxVersion, Reserved3;
         public ulong BuildId, Capabilities;
+        public Slice BindHost; public ushort BindPort, Reserved4;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct Event {

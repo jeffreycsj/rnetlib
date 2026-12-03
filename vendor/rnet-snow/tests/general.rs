@@ -5,40 +5,12 @@
 #![allow(non_snake_case)]
 
 use hex::FromHex;
-use snow::{
-    resolvers::{CryptoResolver, DefaultResolver},
-    Builder, Error,
-};
+use snow::{Builder, Error};
 
-use rand_core::{impls, RngCore};
-use snow::{params::*, types::*};
+use snow::params::*;
 use x25519_dalek as x25519;
 
 type TestResult = Result<(), Box<dyn core::error::Error>>;
-
-#[derive(Default)]
-struct CountingRng(u64);
-
-impl RngCore for CountingRng {
-    fn next_u32(&mut self) -> u32 {
-        u32::try_from(self.next_u64()).expect("u32 should be plenty")
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 += 1;
-        self.0
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        impls::fill_bytes_via_next(self, dest);
-    }
-}
-impl Random for CountingRng {
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), snow::Error> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-}
 
 #[allow(clippy::cast_possible_truncation)]
 fn get_inc_key(start: u8) -> [u8; 32] {
@@ -47,42 +19,6 @@ fn get_inc_key(start: u8) -> [u8; 32] {
         k[usize::from(i)] = start + i;
     }
     k
-}
-
-#[allow(unused)]
-struct TestResolver {
-    next_byte: u8,
-    parent: DefaultResolver,
-}
-
-#[allow(unused)]
-impl TestResolver {
-    pub fn new(next_byte: u8) -> Self {
-        TestResolver { next_byte, parent: DefaultResolver }
-    }
-
-    pub fn next_byte(&mut self, next_byte: u8) {
-        self.next_byte = next_byte;
-    }
-}
-
-impl CryptoResolver for TestResolver {
-    fn resolve_rng(&self) -> Option<Box<dyn Random>> {
-        let rng = CountingRng(u64::from(self.next_byte));
-        Some(Box::new(rng))
-    }
-
-    fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
-        self.parent.resolve_dh(choice)
-    }
-
-    fn resolve_hash(&self, choice: &HashChoice) -> Option<Box<dyn Hash>> {
-        self.parent.resolve_hash(choice)
-    }
-
-    fn resolve_cipher(&self, choice: &CipherChoice) -> Option<Box<dyn Cipher>> {
-        self.parent.resolve_cipher(choice)
-    }
 }
 
 #[test]
@@ -252,7 +188,9 @@ fn test_Xpsk0_expected_value() -> TestResult {
     let len = h_i.write_message(&[], &mut buf)?;
     assert_eq!(len, 96);
 
-    let expected = Vec::<u8>::from_hex("79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51ad51eef529db0dd9127d4aa59a9183e118337d75a4e55e7e00f85c3d20ede536dd0112eec8c3b2a514018a90ab685b027dd24aa0c70b0c0f00524cc23785028b9")?;
+    let expected = Vec::<u8>::from_hex(
+        "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51ad51eef529db0dd9127d4aa59a9183e118337d75a4e55e7e00f85c3d20ede536dd0112eec8c3b2a514018a90ab685b027dd24aa0c70b0c0f00524cc23785028b9",
+    )?;
 
     println!("\nreality:  {}", hex::encode(&buf[..len]));
     println!("expected: {}", hex::encode(&expected));
@@ -323,7 +261,9 @@ fn test_XXpsk0_expected_value() -> TestResult {
     let len = h_r.read_message(&buf[..len], &mut buf2)?;
     assert_eq!(len, 0);
 
-    let expected = Vec::<u8>::from_hex("072b7bbd237ac602c4aa938db36998f31ca4750752d1758d59850c627d0bdbc51205592c3baa101b4a31f062695b7c1dbee99d5123fbd2ad03052078c570e028")?;
+    let expected = Vec::<u8>::from_hex(
+        "072b7bbd237ac602c4aa938db36998f31ca4750752d1758d59850c627d0bdbc51205592c3baa101b4a31f062695b7c1dbee99d5123fbd2ad03052078c570e028",
+    )?;
     println!("\nreality:  {}", hex::encode(&buf[..64]));
     println!("expected: {}", hex::encode(&expected));
     assert_eq!(&buf[..64], &expected[..]);
@@ -388,6 +328,74 @@ fn test_XXpsk3_sanity_session() -> TestResult {
     let len = h_i.write_message(b"hack the planet", &mut buffer_msg)?;
     let len = h_r.read_message(&buffer_msg[..len], &mut buffer_out)?;
     assert_eq!(&buffer_out[..len], b"hack the planet");
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "use-blake3")]
+fn test_sanity_blake3_session() -> TestResult {
+    let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_BLAKE3".parse()?;
+    assert_eq!(params.hash, HashChoice::Blake3);
+    let mut h_i =
+        Builder::new(params.clone()).local_private_key(&get_inc_key(0))?.build_initiator()?;
+    let mut h_r = Builder::new(params).local_private_key(&get_inc_key(1))?.build_responder()?;
+
+    let mut buffer_msg = [0_u8; 200];
+    let mut buffer_out = [0_u8; 200];
+    let len = h_i.write_message(b"abc", &mut buffer_msg)?;
+    h_r.read_message(&buffer_msg[..len], &mut buffer_out)?;
+    let len = h_r.write_message(b"defg", &mut buffer_msg)?;
+    h_i.read_message(&buffer_msg[..len], &mut buffer_out)?;
+    let len = h_i.write_message(b"", &mut buffer_msg)?;
+    h_r.read_message(&buffer_msg[..len], &mut buffer_out)?;
+    assert_eq!(h_i.get_handshake_hash(), h_r.get_handshake_hash());
+
+    let mut h_i = h_i.into_transport_mode()?;
+    let mut h_r = h_r.into_transport_mode()?;
+
+    let len = h_i.write_message(b"hack the planet", &mut buffer_msg)?;
+    let len = h_r.read_message(&buffer_msg[..len], &mut buffer_out)?;
+    assert_eq!(&buffer_out[..len], b"hack the planet");
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "risky-raw-split", feature = "use-chacha20poly1305"))]
+fn test_raw_split_matches_transport_keys() -> TestResult {
+    use snow::resolvers::{CryptoResolver, DefaultResolver};
+
+    let params: NoiseParams = "Noise_NN_25519_ChaChaPoly_SHA256".parse()?;
+    let mut h_i = Builder::new(params.clone()).build_initiator()?;
+    let mut h_r = Builder::new(params).build_responder()?;
+
+    let mut buffer_msg = [0_u8; 200];
+    let mut buffer_out = [0_u8; 200];
+    let len = h_i.write_message(b"", &mut buffer_msg)?;
+    h_r.read_message(&buffer_msg[..len], &mut buffer_out)?;
+    let len = h_r.write_message(b"", &mut buffer_msg)?;
+    h_i.read_message(&buffer_msg[..len], &mut buffer_out)?;
+
+    // Both sides derive the same pair, in spec order (initiator->responder key first).
+    let (k1, k2) = h_i.dangerously_get_raw_split();
+    assert_eq!((k1, k2), h_r.dangerously_get_raw_split());
+    assert_ne!(k1, k2);
+
+    // The raw keys must be the ones transport mode actually uses.
+    let mut h_i = h_i.into_transport_mode()?;
+    let mut h_r = h_r.into_transport_mode()?;
+    let mut cipher = DefaultResolver
+        .resolve_cipher(&CipherChoice::ChaChaPoly)
+        .ok_or("ChaChaPoly not available from DefaultResolver")?;
+
+    let len = h_i.write_message(b"initiator to responder", &mut buffer_msg)?;
+    cipher.set(&k1);
+    let len = cipher.decrypt(0, &[], &buffer_msg[..len], &mut buffer_out)?;
+    assert_eq!(&buffer_out[..len], b"initiator to responder");
+
+    let len = h_r.write_message(b"responder to initiator", &mut buffer_msg)?;
+    cipher.set(&k2);
+    let len = cipher.decrypt(0, &[], &buffer_msg[..len], &mut buffer_out)?;
+    assert_eq!(&buffer_out[..len], b"responder to initiator");
     Ok(())
 }
 
@@ -733,6 +741,332 @@ fn test_checkpointing() -> TestResult {
         .read_message(&buffer_msg[..len], &mut buffer_ok)
         .expect("read_message() should have succeeded");
     Ok(())
+}
+
+/// Builds an initiator/responder pair (both with static keys) and runs the
+/// handshake up to, but not including, message index `stop_before`.
+fn handshake_pair_until(
+    params: &str,
+    stop_before: usize,
+) -> Result<(snow::HandshakeState, snow::HandshakeState), Box<dyn core::error::Error>> {
+    let params: NoiseParams = params.parse()?;
+    let mut h_i =
+        Builder::new(params.clone()).local_private_key(&get_inc_key(0))?.build_initiator()?;
+    let mut h_r = Builder::new(params).local_private_key(&get_inc_key(1))?.build_responder()?;
+
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+    for i in 0..stop_before {
+        let (w, r) = if i % 2 == 0 { (&mut h_i, &mut h_r) } else { (&mut h_r, &mut h_i) };
+        let len = w.write_message(&[], &mut msg)?;
+        r.read_message(&msg[..len], &mut payload)?;
+    }
+    Ok((h_i, h_r))
+}
+
+/// Finishes the handshake into transport mode and checks traffic flows both ways.
+fn assert_transport_works(h_i: snow::HandshakeState, h_r: snow::HandshakeState) -> TestResult {
+    let mut t_i = h_i.into_transport_mode()?;
+    let mut t_r = h_r.into_transport_mode()?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+
+    let len = t_i.write_message(b"ping", &mut msg)?;
+    let len = t_r.read_message(&msg[..len], &mut payload)?;
+    assert_eq!(&payload[..len], b"ping");
+
+    let len = t_r.write_message(b"pong", &mut msg)?;
+    let len = t_i.read_message(&msg[..len], &mut payload)?;
+    assert_eq!(&payload[..len], b"pong");
+    Ok(())
+}
+
+/// In XX's final message (`s, se`), the `se` DH replaces the cipher key before
+/// the payload is authenticated, so a tampered payload used to leave the new
+/// key in place and permanently desync the responder.
+#[test]
+fn test_checkpointing_restores_cipher_key_after_failed_read() -> TestResult {
+    let (mut h_i, mut h_r) = handshake_pair_until("Noise_XX_25519_ChaChaPoly_SHA256", 2)?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+
+    let len = h_i.write_message(b"payload", &mut msg)?;
+    let mut tampered = msg[..len].to_vec();
+    *tampered.last_mut().unwrap() ^= 0x01;
+
+    assert!(matches!(h_r.read_message(&tampered, &mut payload), Err(Error::Decrypt)));
+
+    let len = h_r
+        .read_message(&msg[..len], &mut payload)
+        .expect("genuine message should be accepted after a tampered one was rejected");
+    assert_eq!(&payload[..len], b"payload");
+    assert!(h_r.is_handshake_finished());
+
+    assert_transport_works(h_i, h_r)
+}
+
+/// X1N's third message is `s` with no DH after it, so decrypting `s` succeeds
+/// (n -> n+1) and then the tampered payload fails under the same key.
+#[test]
+fn test_checkpointing_restores_cipher_nonce_after_failed_read() -> TestResult {
+    let (mut h_i, mut h_r) = handshake_pair_until("Noise_X1N_25519_ChaChaPoly_SHA256", 2)?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+
+    let len = h_i.write_message(b"payload", &mut msg)?;
+    let mut tampered = msg[..len].to_vec();
+    *tampered.last_mut().unwrap() ^= 0x01;
+
+    assert!(matches!(h_r.read_message(&tampered, &mut payload), Err(Error::Decrypt)));
+
+    let len = h_r
+        .read_message(&msg[..len], &mut payload)
+        .expect("genuine message should be accepted after a tampered one was rejected");
+    assert_eq!(&payload[..len], b"payload");
+
+    // <- se
+    let len = h_r.write_message(&[], &mut msg)?;
+    h_i.read_message(&msg[..len], &mut payload)?;
+
+    assert_transport_works(h_i, h_r)
+}
+
+/// A failed `write_message()` must leave the handshake able to write the
+/// message again. The buffer here fits XX's encrypted `s` (32 + 16 bytes) but not
+/// the payload, so the failure happens after `s` was encrypted and `se` rekeyed.
+#[test]
+fn test_checkpointing_restores_cipher_state_after_failed_write() -> TestResult {
+    let (mut h_i, mut h_r) = handshake_pair_until("Noise_XX_25519_ChaChaPoly_SHA256", 2)?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+
+    // At least 32 bytes so the keystream-reuse check below covers the full static key.
+    let secret = b"this payload must stay secret!!!";
+    let s_pub = x25519::x25519(get_inc_key(0), x25519::X25519_BASEPOINT_BYTES);
+
+    let mut too_small = [0_u8; 50];
+    assert!(h_i.write_message(secret, &mut too_small).is_err());
+
+    let len = h_i.write_message(secret, &mut msg)?;
+
+    // Message 3 is enc(s) [32 + TAGLEN] || enc(payload). If the retry encrypted both
+    // under the same (key, nonce), the stream cipher keystream cancels out and a
+    // passive observer learns s_pub XOR payload.
+    let (c_s, c_p) = (&msg[..32], &msg[48..80]);
+    let leaked: Vec<u8> = c_s.iter().zip(c_p).map(|(a, b)| a ^ b).collect();
+    let plain_xor: Vec<u8> = s_pub.iter().zip(secret).map(|(a, b)| a ^ b).collect();
+    assert_ne!(leaked, plain_xor, "retried write reused a (key, nonce) pair");
+
+    let len = h_r
+        .read_message(&msg[..len], &mut payload)
+        .expect("message written after a failed write should be readable");
+    assert_eq!(&payload[..len], secret);
+
+    assert_transport_works(h_i, h_r)
+}
+
+#[test]
+fn test_write_message_encrypted_static_without_room_for_tag() -> TestResult {
+    let (mut h_i, mut h_r) = handshake_pair_until("Noise_XX_25519_ChaChaPoly_SHA256", 2)?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+
+    let mut too_small = [0_u8; 32 + 16 - 1];
+    assert!(matches!(h_i.write_message(&[], &mut too_small), Err(Error::Input)));
+
+    let len = h_i.write_message(b"payload", &mut msg)?;
+    let len = h_r
+        .read_message(&msg[..len], &mut payload)
+        .expect("message written after a failed write should be readable");
+    assert_eq!(&payload[..len], b"payload");
+
+    assert_transport_works(h_i, h_r)
+}
+
+#[test]
+fn test_checkpointing_restores_remote_static_after_failed_read() -> TestResult {
+    let (mut h_i, mut h_r) = handshake_pair_until("Noise_XX_25519_ChaChaPoly_SHA256", 2)?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+    let s_pub = x25519::x25519(get_inc_key(0), x25519::X25519_BASEPOINT_BYTES);
+
+    let len = h_i.write_message(b"payload", &mut msg)?;
+    let mut tampered = msg[..len].to_vec();
+    *tampered.last_mut().unwrap() ^= 0x01;
+
+    assert!(h_r.get_remote_static().is_none());
+    assert!(matches!(h_r.read_message(&tampered, &mut payload), Err(Error::Decrypt)));
+    assert!(
+        h_r.get_remote_static().is_none(),
+        "remote static from a rejected message should not be exposed"
+    );
+
+    h_r.read_message(&msg[..len], &mut payload)?;
+    assert_eq!(h_r.get_remote_static(), Some(&s_pub[..]));
+
+    assert_transport_works(h_i, h_r)
+}
+
+#[test]
+fn test_checkpointing_restores_remote_static_after_failed_unencrypted_read() -> TestResult {
+    let (mut h_i, mut h_r) = handshake_pair_until("Noise_IX_25519_ChaChaPoly_SHA256", 0)?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+    let s_pub = x25519::x25519(get_inc_key(0), x25519::X25519_BASEPOINT_BYTES);
+
+    let len = h_i.write_message(b"some payload", &mut msg)?;
+
+    // The payload buffer is too small, so the read fails after `e` and `s` were processed.
+    let mut too_small = [0_u8; 2];
+    assert!(h_r.read_message(&msg[..len], &mut too_small).is_err());
+    assert!(
+        h_r.get_remote_static().is_none(),
+        "remote static from a rejected message should not be exposed"
+    );
+
+    let len = h_r.read_message(&msg[..len], &mut payload)?;
+    assert_eq!(&payload[..len], b"some payload");
+    assert_eq!(h_r.get_remote_static(), Some(&s_pub[..]));
+
+    let len = h_r.write_message(&[], &mut msg)?;
+    h_i.read_message(&msg[..len], &mut payload)?;
+
+    assert_transport_works(h_i, h_r)
+}
+
+#[test]
+fn test_checkpointing_preserves_preset_remote_static() -> TestResult {
+    let params: NoiseParams = "Noise_KK_25519_ChaChaPoly_SHA256".parse()?;
+    let s_pub_i = x25519::x25519(get_inc_key(0), x25519::X25519_BASEPOINT_BYTES);
+    let s_pub_r = x25519::x25519(get_inc_key(1), x25519::X25519_BASEPOINT_BYTES);
+    let mut h_i = Builder::new(params.clone())
+        .local_private_key(&get_inc_key(0))?
+        .remote_public_key(&s_pub_r)?
+        .build_initiator()?;
+    let mut h_r = Builder::new(params)
+        .local_private_key(&get_inc_key(1))?
+        .remote_public_key(&s_pub_i)?
+        .build_responder()?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+
+    let len = h_i.write_message(b"payload", &mut msg)?;
+    let mut tampered = msg[..len].to_vec();
+    *tampered.last_mut().unwrap() ^= 0x01;
+
+    assert!(matches!(h_r.read_message(&tampered, &mut payload), Err(Error::Decrypt)));
+    assert_eq!(h_r.get_remote_static(), Some(&s_pub_i[..]));
+
+    h_r.read_message(&msg[..len], &mut payload)?;
+    let len = h_r.write_message(&[], &mut msg)?;
+    h_i.read_message(&msg[..len], &mut payload)?;
+
+    assert_transport_works(h_i, h_r)
+}
+
+#[test]
+fn test_write_message_rejects_oversized_payload_before_encrypting() -> TestResult {
+    let (mut h_i, mut h_r) = handshake_pair_until("Noise_XX_25519_ChaChaPoly_SHA256", 2)?;
+    let (mut msg, mut payload) = ([0_u8; 1024], [0_u8; 1024]);
+
+    let oversized = vec![0x41_u8; 65535];
+    let mut big_buffer = vec![0_u8; 70000];
+    assert!(matches!(h_i.write_message(&oversized, &mut big_buffer), Err(Error::Input)));
+
+    // Message 3 begins with enc(s) (32 + 16 bytes); nothing after it may have been written.
+    assert!(
+        big_buffer[48..].iter().all(|&b| b == 0),
+        "payload was encrypted into the buffer before the length check failed"
+    );
+
+    let len = h_i.write_message(b"payload", &mut msg)?;
+    let len = h_r.read_message(&msg[..len], &mut payload)?;
+    assert_eq!(&payload[..len], b"payload");
+
+    assert_transport_works(h_i, h_r)
+}
+
+#[test]
+fn test_write_message_allows_max_len_unencrypted_message() -> TestResult {
+    let (mut h_i, mut h_r) = handshake_pair_until("Noise_NN_25519_ChaChaPoly_SHA256", 0)?;
+    let mut msg = vec![0_u8; 70000];
+    let mut payload = vec![0_u8; 70000];
+
+    // NN message 1 is `e` (32 bytes) + plaintext payload.
+    let too_long = vec![0_u8; 65535 - 32 + 1];
+    assert!(matches!(h_i.write_message(&too_long, &mut msg), Err(Error::Input)));
+
+    let max_payload = vec![0x42_u8; 65535 - 32];
+    let len = h_i.write_message(&max_payload, &mut msg)?;
+    assert_eq!(len, 65535);
+
+    let len = h_r.read_message(&msg[..len], &mut payload)?;
+    assert_eq!(&payload[..len], &max_payload[..]);
+    Ok(())
+}
+
+/// Same recovery guarantee for hybrid forward secrecy: the read fails after
+/// `e1` was processed (so `kem_re` is set), and a retry must still complete the
+/// handshake.
+#[test]
+#[cfg(feature = "hfs")]
+#[cfg(feature = "use-pqcrypto-kyber1024")]
+fn test_checkpointing_hfs_failed_read_recovers() -> TestResult {
+    let params: NoiseParams = "Noise_NNhfs_25519+Kyber1024_ChaChaPoly_SHA256".parse()?;
+    let mut h_i = Builder::new(params.clone()).build_initiator()?;
+    let mut h_r = Builder::new(params).build_responder()?;
+    let mut msg = [0_u8; 4096];
+    let mut payload = [0_u8; 4096];
+
+    // -> e, e1
+    let len = h_i.write_message(b"payload", &mut msg)?;
+    let mut too_small = [0_u8; 2];
+    assert!(h_r.read_message(&msg[..len], &mut too_small).is_err());
+    let len = h_r.read_message(&msg[..len], &mut payload)?;
+    assert_eq!(&payload[..len], b"payload");
+
+    // <- e, ee, ekem1
+    let len = h_r.write_message(&[], &mut msg)?;
+    h_i.read_message(&msg[..len], &mut payload)?;
+
+    assert_transport_works(h_i, h_r)
+}
+
+#[test]
+#[cfg(feature = "hfs")]
+#[cfg(feature = "use-pqcrypto-kyber1024")]
+fn test_hfs_write_message_short_buffer_errors_instead_of_panicking() -> TestResult {
+    const DH_LEN: usize = 32;
+    const KYBER1024_PUB_LEN: usize = 1568;
+    const KYBER1024_CT_LEN: usize = 1568;
+    const TAG_LEN: usize = 16;
+
+    let params: NoiseParams = "Noise_NNhfs_25519+Kyber1024_ChaChaPoly_SHA256".parse()?;
+    let mut h_i = Builder::new(params.clone()).build_initiator()?;
+    let mut h_r = Builder::new(params).build_responder()?;
+    let mut msg = vec![0_u8; 4096];
+    let mut payload = vec![0_u8; 4096];
+
+    // -> e, e1 (no key yet, so e1 is not encrypted): exactly DH_LEN + KYBER1024_PUB_LEN.
+    let msg1_len = DH_LEN + KYBER1024_PUB_LEN;
+    for short in [KYBER1024_PUB_LEN, msg1_len - 1] {
+        let mut buf = vec![0_u8; short];
+        assert!(
+            matches!(h_i.write_message(&[], &mut buf), Err(Error::Input)),
+            "{short}-byte buffer for message 1 should be rejected"
+        );
+    }
+    let mut exact = vec![0_u8; msg1_len];
+    let len = h_i.write_message(&[], &mut exact)?;
+    assert_eq!(len, msg1_len);
+    h_r.read_message(&exact[..len], &mut payload)?;
+
+    // <- e, ee, ekem1 (keyed): DH_LEN + KYBER1024_CT_LEN + TAG_LEN, then the payload tag.
+    let msg2_len = DH_LEN + KYBER1024_CT_LEN + TAG_LEN + TAG_LEN;
+    let ekem1_len = DH_LEN + KYBER1024_CT_LEN;
+    for short in [ekem1_len, ekem1_len + TAG_LEN - 1, msg2_len - 1] {
+        let mut buf = vec![0_u8; short];
+        assert!(
+            matches!(h_r.write_message(&[], &mut buf), Err(Error::Input)),
+            "{short}-byte buffer for message 2 should be rejected"
+        );
+    }
+    let len = h_r.write_message(&[], &mut msg)?;
+    assert_eq!(len, msg2_len);
+    h_i.read_message(&msg[..len], &mut payload)?;
+
+    assert_transport_works(h_i, h_r)
 }
 
 #[test]

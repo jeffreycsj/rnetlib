@@ -54,6 +54,8 @@ struct GameServerOptions {
 
 /// Game join options; construction does not connect and default protocol/port are incomplete.
 struct GameClientOptions {
+  std::string bind_host; ///< Optional numeric local IP; empty/port zero selects the OS. Filters DNS by family.
+  uint16_t bind_port = 0; ///< Local port, zero ephemeral; nonzero requires bind_host.
   Transport transport = Transport::Kcp; ///< Fixed transport matching the listener; default KCP.
   std::string host = "127.0.0.1"; ///< DNS name or numeric IP without URL scheme/path or embedded port.
   uint16_t port = 0; ///< Remote service port; default zero is invalid and must be filled.
@@ -179,6 +181,29 @@ struct GameTransportLatest {
   uint64_t admission_message_too_large = 0; ///< Cumulative size-limit rejections.
   uint64_t admission_other_failures = 0; ///< Cumulative admission failures outside the explicit categories.
 };
+
+namespace detail {
+/// Borrowed creation descriptor; referenced option strings must remain live through the native call.
+inline rnet_game_client_config_t game_client_config(
+      const GameClientOptions &options) {
+    rnet_game_client_config_t config{};
+    config.struct_size = sizeof(config);
+    config.abi_version = RNET_ABI_VERSION;
+    config.transport = static_cast<uint32_t>(options.transport);
+    config.remote_host = {reinterpret_cast<const uint8_t *>(options.host.data()), options.host.size()};
+    config.remote_port = options.port;
+    config.join_ticket = {options.join_ticket.empty() ? nullptr : options.join_ticket.data(), options.join_ticket.size()};
+    config.protocol_id = options.protocol.id;
+    config.min_version = options.protocol.min_version;
+    config.max_version = options.protocol.max_version;
+    config.build_id = options.protocol.build_id;
+    config.capabilities = options.protocol.capabilities;
+    config.bind_host = {reinterpret_cast<const uint8_t *>(options.bind_host.data()), options.bind_host.size()};
+    config.bind_port = options.bind_port;
+    return config;
+  }
+
+}  // namespace detail
 
 }  // namespace rnet
 

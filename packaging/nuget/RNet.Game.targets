@@ -1,0 +1,12 @@
+<Project>
+  <!-- Native binaries are qualified only for Linux x64/glibc. Reject other RIDs
+       during build instead of letting an apparently successful install fail at P/Invoke. -->
+  <Target Name="RNetValidatePlatform" BeforeTargets="PrepareForBuild">
+    <PropertyGroup>
+      <_RNetConsumerRid>$(RuntimeIdentifier)</_RNetConsumerRid>
+      <_RNetConsumerRid Condition="'$(_RNetConsumerRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_RNetConsumerRid>
+    </PropertyGroup>
+    <Error Condition="'$(_RNetConsumerRid)' != 'linux-x64'"
+           Text="RNet.Game supports linux-x64 with glibc only; requested '$(_RNetConsumerRid)'. Windows, macOS, ARM64 and musl are not included." />
+  </Target>
+</Project>

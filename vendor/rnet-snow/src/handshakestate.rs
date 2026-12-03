@@ -2,6 +2,7 @@
 use crate::constants::{CIPHERKEYLEN, MAXHASHLEN};
 #[cfg(feature = "hfs")]
 use crate::constants::{MAXKEMCTLEN, MAXKEMPUBLEN, MAXKEMSSLEN};
+use crate::symmetricstate::SymmetricStateCheckpoint;
 #[cfg(feature = "hfs")]
 use crate::types::Kem;
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
     stateless_transportstate::StatelessTransportState,
     symmetricstate::SymmetricState,
     transportstate::TransportState,
-    types::{Dh, Hash, Random},
+    types::{Checkpoint, Dh, Hash, Random},
     utils::Toggle,
 };
 #[cfg(not(feature = "std"))]
@@ -47,6 +48,14 @@ pub struct HandshakeState {
     pub(crate) my_turn: bool,
     pub(crate) message_patterns: MessagePatterns,
     pub(crate) pattern_position: usize,
+}
+
+struct HandshakeCheckpoint {
+    rs: Toggle<[u8; MAXDHLEN]>,
+    re: Toggle<[u8; MAXDHLEN]>,
+    #[cfg(feature = "hfs")]
+    kem_re: Option<[u8; MAXKEMPUBLEN]>,
+    symmetric_state: SymmetricStateCheckpoint,
 }
 
 impl HandshakeState {
@@ -207,7 +216,7 @@ impl HandshakeState {
     /// Will result in `Error::Input` if the size of the output exceeds the max message
     /// length in the Noise Protocol (65535 bytes).
     pub fn write_message(&mut self, payload: &[u8], message: &mut [u8]) -> Result<usize, Error> {
-        let checkpoint = self.symmetricstate.checkpoint();
+        let checkpoint = self.checkpoint();
         match self._write_message(payload, message) {
             Ok(res) => {
                 self.pattern_position += 1;
@@ -215,7 +224,7 @@ impl HandshakeState {
                 Ok(res)
             },
             Err(err) => {
-                self.symmetricstate.restore(checkpoint);
+                self.restore(checkpoint);
                 Err(err)
             },
         }
@@ -251,7 +260,9 @@ impl HandshakeState {
                 Token::S => {
                     if !self.s.is_on() {
                         return Err(StateProblem::MissingKeyMaterial.into());
-                    } else if byte_index + self.s.pub_len() > message.len() {
+                    }
+                    let tag_len = if self.symmetricstate.has_key() { TAGLEN } else { 0 };
+                    if byte_index + self.s.pub_len() + tag_len > message.len() {
                         return Err(Error::Input);
                     }
 
@@ -274,7 +285,8 @@ impl HandshakeState {
                 #[cfg(feature = "hfs")]
                 Token::E1 => {
                     let kem = self.kem.as_mut().ok_or(Error::Input)?;
-                    if kem.pub_len() > message.len() {
+                    let tag_len = if self.symmetricstate.has_key() { TAGLEN } else { 0 };
+                    if byte_index + kem.pub_len() + tag_len > message.len() {
                         return Err(Error::Input);
                     }
 
@@ -289,7 +301,8 @@ impl HandshakeState {
                     let mut kem_output_buf = [0; MAXKEMSSLEN];
                     let mut ciphertext_buf = [0; MAXKEMCTLEN];
 
-                    if kem.ciphertext_len() > message.len() {
+                    let tag_len = if self.symmetricstate.has_key() { TAGLEN } else { 0 };
+                    if byte_index + kem.ciphertext_len() + tag_len > message.len() {
                         return Err(Error::Input);
                     }
 
@@ -309,14 +322,13 @@ impl HandshakeState {
             }
         }
 
-        if byte_index + payload.len() + TAGLEN > message.len() {
+        let tag_len = if self.symmetricstate.has_key() { TAGLEN } else { 0 };
+        let target_len = byte_index + payload.len() + tag_len;
+        if target_len > message.len() || target_len > MAXMSGLEN {
             return Err(Error::Input);
         }
         byte_index +=
             self.symmetricstate.encrypt_and_mix_hash(payload, &mut message[byte_index..])?;
-        if byte_index > MAXMSGLEN {
-            return Err(Error::Input);
-        }
         if self.pattern_position == (self.message_patterns.len() - 1) {
             self.symmetricstate.split(&mut self.cipherstates.0, &mut self.cipherstates.1);
         }
@@ -334,7 +346,7 @@ impl HandshakeState {
     ///
     /// Will result in `StateProblem::Exhausted` if the max nonce count overflows.
     pub fn read_message(&mut self, message: &[u8], payload: &mut [u8]) -> Result<usize, Error> {
-        let checkpoint = self.symmetricstate.checkpoint();
+        let checkpoint = self.checkpoint();
         match self._read_message(message, payload) {
             Ok(res) => {
                 self.pattern_position += 1;
@@ -342,7 +354,7 @@ impl HandshakeState {
                 Ok(res)
             },
             Err(err) => {
-                self.symmetricstate.restore(checkpoint);
+                self.restore(checkpoint);
                 Err(err)
             },
         }
@@ -509,9 +521,12 @@ impl HandshakeState {
     /// feature has to be enabled to use this function.
     #[cfg(feature = "risky-raw-split")]
     pub fn dangerously_get_raw_split(&mut self) -> ([u8; CIPHERKEYLEN], [u8; CIPHERKEYLEN]) {
-        let mut output = ([0u8; MAXHASHLEN], [0u8; MAXHASHLEN]);
+        let mut output = ([0_u8; MAXHASHLEN], [0_u8; MAXHASHLEN]);
         self.symmetricstate.split_raw(&mut output.0, &mut output.1);
-        (output.0[..CIPHERKEYLEN].try_into().unwrap(), output.1[..CIPHERKEYLEN].try_into().unwrap())
+        let mut keys = ([0_u8; CIPHERKEYLEN], [0_u8; CIPHERKEYLEN]);
+        keys.0.copy_from_slice(&output.0[..CIPHERKEYLEN]);
+        keys.1.copy_from_slice(&output.1[..CIPHERKEYLEN]);
+        keys
     }
 
     /// Convert this `HandshakeState` into a `TransportState` with an internally stored nonce.
@@ -536,5 +551,28 @@ impl HandshakeState {
 impl fmt::Debug for HandshakeState {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("HandshakeState").finish()
+    }
+}
+
+impl Checkpoint<HandshakeCheckpoint> for HandshakeState {
+    fn checkpoint(&self) -> HandshakeCheckpoint {
+        HandshakeCheckpoint {
+            rs: self.rs,
+            re: self.re,
+            #[cfg(feature = "hfs")]
+            kem_re: self.kem_re,
+            symmetric_state: self.symmetricstate.checkpoint(),
+        }
+    }
+
+    fn restore(&mut self, checkpoint: HandshakeCheckpoint) {
+        self.rs = checkpoint.rs;
+        self.re = checkpoint.re;
+        #[cfg(feature = "hfs")]
+        {
+            self.kem_re = checkpoint.kem_re;
+        }
+
+        self.symmetricstate.restore(checkpoint.symmetric_state);
     }
 }

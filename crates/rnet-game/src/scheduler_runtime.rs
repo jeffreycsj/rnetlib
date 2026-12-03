@@ -40,6 +40,10 @@ impl GameRuntime {
                 })
             })
             .transpose()?;
+        let require_encryption = self
+            .network
+            .session_security_state(session)?
+            .requires_encryption();
         // Keep readiness stable through admission. Session cleanup takes the write side before
         // removing queued messages, so it cannot miss an enqueue that already passed validation.
         self.admission
@@ -48,6 +52,7 @@ impl GameRuntime {
                     .lock()
                     .expect("scheduled queue poisoned")
                     .enqueue(ScheduledMessage {
+                        require_encryption,
                         session,
                         payload: Bytes::copy_from_slice(payload),
                         sequence: options.sequence,
@@ -96,6 +101,7 @@ impl GameRuntime {
                     priority: message.priority,
                     expires_after: None,
                 },
+                message.require_encryption,
             );
             let mut queue = self.scheduled.lock().expect("scheduled queue poisoned");
             match result {

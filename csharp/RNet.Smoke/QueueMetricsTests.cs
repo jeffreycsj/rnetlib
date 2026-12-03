@@ -90,15 +90,20 @@ internal static class QueueMetricsTests {
         // The existing text exporter independently maps native histograms; compare the ABI tail too.
         var text = server.PrometheusSnapshot();
         foreach (var (metric, value) in new[] {
-            ("queue_delay_us{quantile=\"0.9\"}", forwarded.QueueDelayP90Us),
-            ("queue_delay_us{quantile=\"0.95\"}", forwarded.QueueDelayP95Us),
-            ("queue_delay_us{quantile=\"0.99\"}", forwarded.QueueDelayP99Us),
-            ("queue_delay_us{quantile=\"max\"}", forwarded.QueueDelayMaxUs),
-            ("tick_queue_delay_us{quantile=\"0.9\"}", forwarded.TickQueueDelayP90Us),
-            ("tick_queue_delay_us{quantile=\"0.95\"}", forwarded.TickQueueDelayP95Us),
-            ("tick_queue_delay_us{quantile=\"0.99\"}", forwarded.TickQueueDelayP99Us),
-            ("tick_queue_delay_us{quantile=\"max\"}", forwarded.TickQueueDelayMaxUs)
-        }) Require(text.Split('\n').Contains($"rnet_game_scheduled_{metric} {value}"), "typed/text histogram agreement");
+            ("queue_delay_seconds{quantile=\"0.9\"}", forwarded.QueueDelayP90Us),
+            ("queue_delay_seconds{quantile=\"0.95\"}", forwarded.QueueDelayP95Us),
+            ("queue_delay_seconds{quantile=\"0.99\"}", forwarded.QueueDelayP99Us),
+            ("queue_delay_max_seconds", forwarded.QueueDelayMaxUs),
+            ("tick_queue_delay_seconds{quantile=\"0.9\"}", forwarded.TickQueueDelayP90Us),
+            ("tick_queue_delay_seconds{quantile=\"0.95\"}", forwarded.TickQueueDelayP95Us),
+            ("tick_queue_delay_seconds{quantile=\"0.99\"}", forwarded.TickQueueDelayP99Us),
+            ("tick_queue_delay_max_seconds", forwarded.TickQueueDelayMaxUs)
+        }) {
+            var prefix = $"rnet_game_scheduled_{metric} ";
+            var sample = text.Split('\n').Single(line => line.StartsWith(prefix, StringComparison.Ordinal));
+            var seconds = double.Parse(sample[prefix.Length..], System.Globalization.CultureInfo.InvariantCulture);
+            Require(Math.Abs(seconds * 1_000_000.0 - value) < 0.001, "typed/text histogram agreement");
+        }
         Require(staged.QueuedMessages == 10 && staged.Forwarded == 0, "owned snapshot remains unchanged");
         server.Send(session, Array.Empty<byte>(), new GameSendOptions { ExpiryMs = 1 });
         Thread.Sleep(20);

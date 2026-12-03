@@ -43,23 +43,31 @@ func rnet_go_log_bridge(
 	default:
 		return
 	}
+	name, nameErr := goString(eventName, eventNameLen)
+	text, textErr := goString(message, messageLen)
+	if nameErr != nil || textErr != nil {
+		return
+	}
 	logger(LogRecord{
 		TimestampUnixMillis: uint64(timestampUnixMillis),
 		Level:               LogLevel(level),
-		EventName:           goString(eventName, eventNameLen),
+		EventName:           name,
 		Runtime:             uint64(runtimeID),
 		Endpoint:            Endpoint(endpoint),
 		Session:             Session(session),
 		Transport:           Transport(transport),
 		ErrorCode:           int32(errorCode),
 		CorrelationID:       uint64(correlationID),
-		Message:             goString(message, messageLen),
+		Message:             text,
 	})
 }
 
-func goString(data *C.uint8_t, length C.size_t) string {
-	if data == nil || length == 0 {
-		return ""
+// Native lengths are size_t; narrowing them to C.int before validation can
+// wrap and read the wrong memory. Share the event-buffer boundary checks.
+func goString(data *C.uint8_t, length C.size_t) (string, error) {
+	bytes, err := copyNativeBytes(data, length)
+	if err != nil {
+		return "", err
 	}
-	return C.GoStringN((*C.char)(unsafe.Pointer(data)), C.int(length))
+	return string(bytes), nil
 }

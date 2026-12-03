@@ -25,17 +25,17 @@ pub(crate) fn cleanup_peer(
     wire: &mut DatagramWire,
     peer: SocketAddr,
     session: Handle,
-) {
+) -> bool {
     if let Some(current) = peers.get(&peer) {
         if matches!(current, Peer::ServerReject { .. }) {
             // The session is gone, but UDP/KCP still owns a bounded terminal control response.
             // Dropping it here would turn an explicit rejection into a client-side timeout.
-            return;
+            return false;
         }
         // An old route's asynchronous cleanup can arrive after this address has rejoined.
         // Match the generation-bearing session handle before releasing the new peer's state.
         if current.session() != Some(session) {
-            return;
+            return false;
         }
     }
     peers.remove(&peer);
@@ -43,6 +43,7 @@ pub(crate) fn cleanup_peer(
         *deferred_count = deferred_count.saturating_sub(queued.len());
     }
     wire.remove_peer(peer);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -60,6 +61,34 @@ pub(crate) async fn drive_server(
     scratch_peers.clear();
     scratch_peers.extend(peers.keys().copied());
     for &peer in scratch_peers.iter() {
+        // The common ready/idle case needs no owned state transition. Keep its crypto and
+        // KCP-adjacent state in place rather than moving every peer out of the map each tick.
+        if let Some(Peer::Established {
+            controller,
+            commands,
+            last_activity,
+            transition_deadline,
+            ..
+        }) = peers.get(&peer)
+        {
+            let transition_expired =
+                transition_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            let command_ready = !controller.is_transitioning()
+                && commands.as_ref().is_some_and(|queue| !queue.is_empty());
+            let rekey_due = commands.is_some()
+                && !controller.is_transitioning()
+                && controller.mode() == rnet_protocol::control::SecurityMode::Encrypted
+                && automatic_rekeys
+                    .get(&peer)
+                    .is_some_and(|rekey| rekey.is_due(Instant::now()));
+            if last_activity.elapsed() < shared.config.datagram_idle_timeout
+                && !transition_expired
+                && !command_ready
+                && !rekey_due
+            {
+                continue;
+            }
+        }
         let Some(state) = peers.remove(&peer) else {
             continue;
         };
@@ -123,7 +152,7 @@ pub(crate) async fn drive_server(
                         remove_session_with_error(shared, session, "datagram_auth_write", error);
                         continue;
                     }
-                    if accepted && mark_session_established(shared, session).is_ok() {
+                    if accepted && mark_session_established(shared, session, mode).is_ok() {
                         if try_push_session_event(
                             shared,
                             session_event(EventType::SessionOpened, endpoint, session),
@@ -219,6 +248,14 @@ pub(crate) async fn drive_server(
                                 controller.begin_rekey()
                             }
                         };
+                        if control.is_err() && matches!(command, SecurityCommand::SetMode(_)) {
+                            crate::security_state::commit(
+                                shared,
+                                session,
+                                controller.mode(),
+                                crate::SecurityOperation::ModeSwitch,
+                            );
+                        }
                         pending_control = control.ok();
                     }
                 }

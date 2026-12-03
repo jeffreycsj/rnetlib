@@ -11,13 +11,20 @@ static inline void rnet_go_log_shim(
     int32_t error_code, uint64_t correlation_id, const uint8_t *message,
     size_t message_len);
 
+extern uint32_t rnet_go_verify_bridge(void *, uint8_t *, size_t);
+static inline uint32_t rnet_go_verify_shim(void *user, const uint8_t *key, size_t length) {
+  return rnet_go_verify_bridge(user, (uint8_t *)key, length);
+}
+
 static inline int32_t rnet_go_game_runtime_create(
     const rnet_game_config_t *config, const rnet_config_t *network_config,
+    const rnet_game_quality_policy_t *quality_policy,
     const uint8_t *client_private_key,
-    const uint8_t *server_public_key, uintptr_t logger_handle,
+    const uint8_t *server_public_key, uintptr_t verifier_handle, uintptr_t logger_handle,
     uint32_t min_log_level, rnet_runtime_t *out) {
   rnet_game_config_t configured = *config;
   configured.network_config = network_config;
+  configured.quality_policy = quality_policy;
   rnet_logger_t logger = {0};
   if (logger_handle != 0) {
     logger.struct_size = sizeof(logger);
@@ -27,7 +34,7 @@ static inline int32_t rnet_go_game_runtime_create(
     logger.min_level = min_log_level;
     configured.logger = &logger;
   }
-  if (client_private_key == NULL || server_public_key == NULL) {
+  if (client_private_key == NULL) {
     return rnet_game_runtime_create(&configured, NULL, out);
   }
   rnet_client_security_t security = {0};
@@ -36,7 +43,11 @@ static inline int32_t rnet_go_game_runtime_create(
   security.local_private_key.ptr = client_private_key;
   security.local_private_key.len = 32;
   security.expected_server_public_key.ptr = server_public_key;
-  security.expected_server_public_key.len = 32;
+  security.expected_server_public_key.len = server_public_key == NULL ? 0 : 32;
+  if (verifier_handle != 0) {
+    security.verify_server = rnet_go_verify_shim;
+    security.user_data = (void *)verifier_handle;
+  }
   return rnet_game_runtime_create(&configured, &security, out);
 }
 
@@ -65,7 +76,7 @@ static inline rnet_game_client_config_t rnet_go_game_client_config(
     uint32_t transport, const uint8_t *host, size_t host_len, uint16_t port,
     const uint8_t *join_ticket, size_t join_ticket_len, uint64_t protocol_id,
     uint32_t min_version, uint32_t max_version, uint64_t build_id,
-    uint64_t capabilities) {
+    uint64_t capabilities, const uint8_t *bind_host, size_t bind_host_len, uint16_t bind_port) {
   rnet_game_client_config_t config = {0};
   config.struct_size = sizeof(config);
   config.abi_version = RNET_ABI_VERSION;
@@ -80,6 +91,7 @@ static inline rnet_game_client_config_t rnet_go_game_client_config(
   config.max_version = max_version;
   config.build_id = build_id;
   config.capabilities = capabilities;
+  config.bind_host.ptr = bind_host; config.bind_host.len = bind_host_len; config.bind_port = bind_port;
   return config;
 }
 
@@ -88,10 +100,10 @@ static inline int32_t rnet_go_game_client_connect(
     size_t host_len, uint16_t port, const uint8_t *join_ticket,
     size_t join_ticket_len, uint64_t protocol_id, uint32_t min_version,
     uint32_t max_version, uint64_t build_id, uint64_t capabilities,
-    rnet_endpoint_t *out) {
+    const uint8_t *bind_host, size_t bind_host_len, uint16_t bind_port, rnet_endpoint_t *out) {
   rnet_game_client_config_t config = rnet_go_game_client_config(
       transport, host, host_len, port, join_ticket, join_ticket_len, protocol_id,
-      min_version, max_version, build_id, capabilities);
+      min_version, max_version, build_id, capabilities, bind_host, bind_host_len, bind_port);
   return rnet_game_client_connect(runtime, &config, out);
 }
 
@@ -100,11 +112,12 @@ static inline int32_t rnet_go_game_client_resume_connect(
     size_t host_len, uint16_t port, const uint8_t *join_ticket,
     size_t join_ticket_len, uint64_t protocol_id, uint32_t min_version,
     uint32_t max_version, uint64_t build_id, uint64_t capabilities,
+    const uint8_t *bind_host, size_t bind_host_len, uint16_t bind_port,
     rnet_session_t old_session, const uint8_t *resume_ticket,
     size_t resume_ticket_len, rnet_endpoint_t *out) {
   rnet_game_client_config_t config = rnet_go_game_client_config(
       transport, host, host_len, port, join_ticket, join_ticket_len, protocol_id,
-      min_version, max_version, build_id, capabilities);
+      min_version, max_version, build_id, capabilities, bind_host, bind_host_len, bind_port);
   rnet_slice_t ticket = {resume_ticket, resume_ticket_len};
   return rnet_game_client_resume_connect(runtime, &config, old_session,
                                                 ticket, out);
@@ -139,7 +152,7 @@ static inline void rnet_go_log_shim(
 
 static inline int32_t rnet_go_runtime_create(
     const rnet_config_t *config, const uint8_t *client_private_key,
-    const uint8_t *server_public_key, uintptr_t logger_handle,
+    const uint8_t *server_public_key, uintptr_t verifier_handle, uintptr_t logger_handle,
     uint32_t min_log_level, rnet_runtime_t *out) {
   rnet_config_t configured = *config;
   rnet_logger_t logger = {0};
@@ -151,7 +164,7 @@ static inline int32_t rnet_go_runtime_create(
     logger.min_level = min_log_level;
     configured.logger = &logger;
   }
-  if (client_private_key == NULL || server_public_key == NULL) {
+  if (client_private_key == NULL) {
     return rnet_runtime_create(&configured, NULL, out);
   }
   rnet_client_security_t security = {0};
@@ -160,7 +173,11 @@ static inline int32_t rnet_go_runtime_create(
   security.local_private_key.ptr = client_private_key;
   security.local_private_key.len = 32;
   security.expected_server_public_key.ptr = server_public_key;
-  security.expected_server_public_key.len = 32;
+  security.expected_server_public_key.len = server_public_key == NULL ? 0 : 32;
+  if (verifier_handle != 0) {
+    security.verify_server = rnet_go_verify_shim;
+    security.user_data = (void *)verifier_handle;
+  }
   return rnet_runtime_create(&configured, &security, out);
 }
 

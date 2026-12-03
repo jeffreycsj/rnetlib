@@ -71,12 +71,14 @@ pub struct LatencyMetricSnapshot {
 #[derive(Debug)]
 pub(crate) struct Latencies {
     histograms: [LatencyHistogram; LATENCY_KIND_COUNT],
+    window: [LatencyHistogram; LATENCY_KIND_COUNT],
 }
 
 impl Default for Latencies {
     fn default() -> Self {
         Self {
             histograms: std::array::from_fn(|_| LatencyHistogram::default()),
+            window: std::array::from_fn(|_| LatencyHistogram::default()),
         }
     }
 }
@@ -84,6 +86,7 @@ impl Default for Latencies {
 impl Latencies {
     pub(crate) fn record(&self, kind: LatencyKind, duration: Duration) {
         self.histograms[kind as usize - 1].record(duration);
+        self.window[kind as usize - 1].record(duration);
     }
 
     pub(crate) fn snapshot(&self) -> [LatencyMetricSnapshot; LATENCY_KIND_COUNT] {
@@ -116,7 +119,7 @@ impl Latencies {
         ];
         std::array::from_fn(|index| LatencyMetricSnapshot {
             kind: KINDS[index],
-            latency: self.histograms[index].snapshot_and_reset(),
+            latency: self.window[index].snapshot_and_reset(),
         })
     }
 }
@@ -265,4 +268,21 @@ impl Metrics {
 
 fn reason_index(reason: ErrorCode) -> usize {
     (reason as i32).unsigned_abs() as usize
+}
+
+#[cfg(test)]
+mod latency_window_tests {
+    use super::{Latencies, LatencyKind};
+    use std::time::Duration;
+    #[test]
+    fn window_drain_never_resets_lifetime_histograms() {
+        let l = Latencies::default();
+        l.record(LatencyKind::Connect, Duration::from_micros(100));
+        assert_eq!(l.drain_window()[0].latency.sample_count, 1);
+        assert_eq!(l.snapshot()[0].latency.sample_count, 1);
+        assert_eq!(l.drain_window()[0].latency.sample_count, 0);
+        l.record(LatencyKind::Connect, Duration::from_micros(200));
+        assert_eq!(l.drain_window()[0].latency.sample_count, 1);
+        assert_eq!(l.snapshot()[0].latency.sample_count, 2);
+    }
 }

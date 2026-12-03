@@ -16,9 +16,9 @@ rnet_session_closed_total{reason_code="-10"}
 rnet_session_closed_total{reason_code="-12"}
 rnet_session_closed_total{reason_code="-14"}
 rnet_session_closed_total{reason_code="-16"}
-rnet_latency_us{kind="4",quantile="0.99"}
-rnet_latency_us{kind="5",quantile="0.95"}
-rnet_latency_us{kind="7",quantile="0.99"}
+rnet_latency_seconds{kind="4",quantile="0.99"}
+rnet_latency_seconds{kind="5",quantile="0.95"}
+rnet_latency_seconds{kind="7",quantile="0.99"}
 rnet_latency_samples_total{kind="4"}
 rnet_game_scheduled_queued_bytes
 rnet_game_scheduled_admission_rejected_total
@@ -30,8 +30,8 @@ rnet_game_logger_enabled
 rnet_game_logger_dropped_total
 rnet_game_logger_sink_panics_total
 rnet_game_heartbeat_timeouts_total
-rnet_game_heartbeat_rtt_us{quantile="0.95"}
-rnet_game_heartbeat_rtt_us{quantile="0.99"}
+rnet_game_heartbeat_rtt_seconds{quantile="0.95"}
+rnet_game_heartbeat_rtt_seconds{quantile="0.99"}
 rnet_game_heartbeat_rtt_samples_total
 rnet_game_plaintext_invalid_envelopes_dropped_total
 rnet_game_resume_tickets_rejected_total

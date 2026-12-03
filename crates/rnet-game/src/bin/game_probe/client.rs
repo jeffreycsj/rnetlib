@@ -48,6 +48,7 @@ pub fn run(config: &Config, runtime: &GameRuntime, token: &[u8], stats: &mut Sta
             stream: index as u32,
         };
         let endpoint = runtime.connect_host(GameHostClientConfig {
+            bind_addr: None,
             transport: config.transport,
             host: host.clone(),
             port: *port,

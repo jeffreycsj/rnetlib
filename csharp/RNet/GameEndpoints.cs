@@ -44,10 +44,12 @@ public sealed unsafe partial class GameRuntime {
         ArgumentNullException.ThrowIfNull(o);
         using var h = Lease();
         var host = Encoding.UTF8.GetBytes(o.Host);
+        var bind = Encoding.UTF8.GetBytes(o.BindHost ?? "");
         ArgumentNullException.ThrowIfNull(o.JoinTicket);
-        fixed (byte* hp = host, tp = o.JoinTicket, rp = resumeTicket) {
+        fixed (byte* hp = host, bp = bind, tp = o.JoinTicket, rp = resumeTicket) {
             var ticket = new Native.Slice(rp, resumeTicket.Length);
             var raw = new Native.Client { Size = (uint)sizeof(Native.Client), Abi = Native.AbiVersion, Transport = (uint)o.Transport,
+                BindHost = new Native.Slice(bp, bind.Length), BindPort = o.BindPort,
                 Host = new Native.Slice(hp, host.Length), Port = o.Port, Ticket = new Native.Slice(tp, o.JoinTicket.Length),
                 ProtocolId = o.ProtocolId, MinVersion = o.MinVersion, MaxVersion = o.MaxVersion, BuildId = o.BuildId, Capabilities = o.Capabilities };
             ulong endpoint;

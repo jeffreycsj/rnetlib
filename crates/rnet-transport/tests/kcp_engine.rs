@@ -110,3 +110,69 @@ fn kcp_accepts_valid_serials_across_the_signed_boundary() {
         .input(&packet, 0x8000_0010)
         .expect("the full KCP serial number space must remain usable");
 }
+
+#[test]
+fn delayed_ack_over_a_minute_and_across_clock_wrap_is_accepted() {
+    for start in [0, u32::MAX as u64 - 10_000] {
+        let mut sender = RustKcpEngine::new(91).unwrap();
+        let mut receiver = RustKcpEngine::new(91).unwrap();
+        sender.send(b"delayed").unwrap();
+        let mut packets = Vec::new();
+        sender.update(start, &mut |packet| packets.push(packet.to_vec()));
+        assert!(!packets.is_empty());
+        for packet in packets {
+            receiver.input(&packet, start).unwrap();
+        }
+        let mut acknowledgements = Vec::new();
+        receiver.update(start, &mut |packet| acknowledgements.push(packet.to_vec()));
+        assert!(!acknowledgements.is_empty());
+        for packet in acknowledgements {
+            sender
+                .input(&packet, start + 90_000)
+                .expect("valid delayed ACK");
+        }
+    }
+}
+
+#[test]
+fn exhausted_kcp_retransmissions_reject_further_sends() {
+    let mut sender = RustKcpEngine::new(92).unwrap();
+    sender.send(b"unreachable").unwrap();
+    for now in (0..10_000_000).step_by(60_000) {
+        sender.update(now, &mut |_| {});
+    }
+    assert!(
+        sender.send(b"must not queue forever").is_err(),
+        "dead KCP link still admits work"
+    );
+}
+
+#[test]
+fn new_data_and_ack_flush_before_the_periodic_interval() {
+    let mut sender = RustKcpEngine::new(88).unwrap();
+    let mut receiver = RustKcpEngine::new(88).unwrap();
+    sender.update(0, &mut |_| {});
+    receiver.update(0, &mut |_| {});
+    sender.send(b"tick").unwrap();
+    let mut packets = Vec::new();
+    sender.update(1, &mut |p| packets.push(p.to_vec()));
+    assert_eq!(
+        packets.len(),
+        1,
+        "fresh data waited for the 10ms periodic interval"
+    );
+    receiver.input(&packets[0], 2).unwrap();
+    let mut received = BytesMut::new();
+    assert_eq!(receiver.recv(&mut received).unwrap(), Some(4));
+    let mut acks = Vec::new();
+    receiver.update(2, &mut |p| acks.push(p.to_vec()));
+    assert!(!acks.is_empty(), "ACK waited for the periodic interval");
+    for ack in acks {
+        sender.input(&ack, 3).unwrap();
+    }
+    packets.clear();
+    for now in [3, 10, 1000] {
+        sender.update(now, &mut |p| packets.push(p.to_vec()));
+    }
+    assert!(packets.is_empty(), "acknowledged message retransmitted");
+}

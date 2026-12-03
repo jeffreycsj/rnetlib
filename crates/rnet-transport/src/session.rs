@@ -29,7 +29,7 @@ pub struct SendOptions {
 
 impl NetworkRuntime {
     /// Checks size and ready-state without allocating or enqueuing a frame.
-    /// Staging layers use the same UDP frame ceiling as the normal send path.
+    /// Staging layers use the same Noise, UDP and KCP message ceilings as normal sends.
     /// `payload_len` excludes the transport header. Success reserves no capacity and can race
     /// close/backpressure; the later send may still fail. A pending handshake returns
     /// `HandshakeRequired`; stale handles and oversized bodies return their respective errors.
@@ -56,18 +56,34 @@ impl NetworkRuntime {
                 "session handshake has not completed",
             ));
         }
-        if let SessionTarget::Udp { max_frame_len, .. } = &route.target {
-            let frame_len = payload_len
-                .checked_add(rnet_protocol::HEADER_LEN)
-                .ok_or_else(|| {
-                    RnetError::new(ErrorCode::MessageTooLarge, "frame length overflow")
-                })?;
-            if frame_len > *max_frame_len {
-                return Err(RnetError::new(
-                    ErrorCode::MessageTooLarge,
-                    "encoded frame exceeds UDP datagram limit",
-                ));
-            }
+        let frame_len = payload_len
+            .checked_add(rnet_protocol::HEADER_LEN)
+            .ok_or_else(|| RnetError::new(ErrorCode::MessageTooLarge, "frame length overflow"))?;
+        self.validate_frame_len(&route.target, frame_len)?;
+        Ok(())
+    }
+
+    /// Bounds admitted bytes for either security mode so an asynchronous mode switch cannot
+    /// turn an accepted message into an encoding failure. KCP's ceiling includes its outer
+    /// record and explicit datagram nonce; UDP routes already subtract that wire overhead.
+    fn validate_frame_len(&self, target: &SessionTarget, frame_len: usize) -> Result<()> {
+        const NOISE_FRAME_MAX: usize = 65_535 - 16 - 5;
+        let transport_max = match target {
+            SessionTarget::Tcp(_) => NOISE_FRAME_MAX,
+            SessionTarget::Udp { max_frame_len, .. } => *max_frame_len,
+            SessionTarget::Kcp { .. } => self
+                .shared
+                .config
+                .max_datagram_size
+                .saturating_sub(24)
+                .saturating_mul(127)
+                .saturating_sub(crate::adaptive_codec::ENCRYPTED_UDP_WIRE_OVERHEAD),
+        };
+        if frame_len > transport_max.min(NOISE_FRAME_MAX) {
+            return Err(RnetError::new(
+                ErrorCode::MessageTooLarge,
+                "message exceeds the transport's protected single-record limit",
+            ));
         }
         Ok(())
     }
@@ -105,27 +121,32 @@ impl NetworkRuntime {
     }
 
     fn send_security_command(&self, session: Handle, command: SecurityCommand) -> Result<()> {
-        let sender = self
-            .shared
-            .sessions
-            .lock()
-            .expect("session table poisoned")
+        let sessions = self.shared.sessions.lock().expect("session table poisoned");
+        let route = sessions
             .get(session)
-            .ok_or_else(|| RnetError::new(ErrorCode::InvalidHandle, "invalid session"))?
-            .security_commands
-            .clone()
-            .ok_or_else(|| {
-                RnetError::new(
-                    ErrorCode::InvalidState,
-                    "session is not controlled by an adaptive server",
-                )
-            })?;
-        sender.try_send(command).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => {
-                RnetError::new(ErrorCode::WouldBlock, "security transition already queued")
+            .ok_or_else(|| RnetError::new(ErrorCode::InvalidHandle, "invalid session"))?;
+        let sender = route.security_commands.as_ref().ok_or_else(|| {
+            RnetError::new(
+                ErrorCode::InvalidState,
+                "session is not controlled by an adaptive server",
+            )
+        })?;
+        let mode_command = matches!(command, SecurityCommand::SetMode(_));
+        // Account before publication; a fast worker may complete before try_send returns.
+        if mode_command {
+            route.security.queued();
+        }
+        sender.try_send(command).map_err(|error| {
+            if mode_command {
+                route.security.cancelled_command();
             }
-            mpsc::error::TrySendError::Closed(_) => {
-                RnetError::new(ErrorCode::InvalidState, "session is closed")
+            match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    RnetError::new(ErrorCode::WouldBlock, "security transition already queued")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    RnetError::new(ErrorCode::InvalidState, "session is closed")
+                }
             }
         })
     }
@@ -161,6 +182,8 @@ impl NetworkRuntime {
     /// `payload` may be empty and is copied before return; the caller retains its buffer.
     /// UDP must fit the configured datagram ceiling including framing/security overhead.
     /// TCP/KCP reliability does not guarantee delivery after a close or local queue rejection.
+    /// All modes enforce the protected single-record ceiling (at most 65,494 body bytes);
+    /// KCP's MTU/fragment limit or UDP's datagram limit can reduce this further.
     ///
     /// Business message types belong in the payload; typed and legacy sends are not supported.
     ///
@@ -206,19 +229,39 @@ impl NetworkRuntime {
         payload: &[u8],
         options: SendOptions,
     ) -> Result<()> {
+        self.send_with_protection(session, payload, options, false)
+    }
+
+    /// Internal staging handoff: true retains an earlier confidentiality requirement;
+    /// false still follows the current transport policy and never forces plaintext.
+    #[doc(hidden)]
+    pub fn send_with_protection(
+        &self,
+        session: Handle,
+        payload: &[u8],
+        options: SendOptions,
+        require_encryption: bool,
+    ) -> Result<()> {
         if self.shared.state.load() != Lifecycle::Running {
             return Err(RnetError::new(
                 ErrorCode::InvalidState,
                 "runtime is not accepting sends",
             ));
         }
+        self.validate_payload_len(session, payload.len())?;
         let frame = encode_frame(
             options.correlation_id,
             0,
             payload,
             self.shared.config.max_body_len,
         )?;
-        self.enqueue_encoded(session, frame, OutboundKind::Data)
+        let length = frame.len();
+        self.enqueue_encoded(session, frame, OutboundKind::Data, require_encryption)
+            .inspect_err(|error| {
+                if error.code() == ErrorCode::WouldBlock {
+                    self.mark_send_blocked(session, length);
+                }
+            })
     }
 
     /// Sends a game-library control through Noise even when business data is plaintext.
@@ -241,17 +284,24 @@ impl NetworkRuntime {
             session,
             Bytes::copy_from_slice(payload),
             OutboundKind::GameControl,
+            true,
         )
     }
 
-    fn enqueue_encoded(&self, session: Handle, frame: Bytes, kind: OutboundKind) -> Result<()> {
+    fn enqueue_encoded(
+        &self,
+        session: Handle,
+        frame: Bytes,
+        kind: OutboundKind,
+        require_encryption: bool,
+    ) -> Result<()> {
         if self.shared.state.load() != Lifecycle::Running {
             return Err(RnetError::new(
                 ErrorCode::InvalidState,
                 "runtime is not accepting sends",
             ));
         }
-        let (target, session_budget) = {
+        let (target, session_budget, protect) = {
             let sessions = self.shared.sessions.lock().expect("session table poisoned");
             let route = sessions
                 .get(session)
@@ -268,17 +318,14 @@ impl NetworkRuntime {
                     "game controls require an adaptive Noise session",
                 ));
             }
-            (route.target.clone(), route.queued_bytes.clone())
+            (
+                route.target.clone(),
+                route.queued_bytes.clone(),
+                require_encryption || route.security.requires_encryption(),
+            )
         };
-        if let SessionTarget::Udp { max_frame_len, .. } = &target {
-            if frame.len() > *max_frame_len {
-                return Err(RnetError::new(
-                    ErrorCode::MessageTooLarge,
-                    "encoded frame exceeds UDP datagram limit",
-                ));
-            }
-        }
-        let outbound = match kind {
+        self.validate_frame_len(&target, frame.len())?;
+        let mut outbound = match kind {
             OutboundKind::Data => {
                 Outbound::with_budgets(frame, &self.shared.send_budget, &session_budget)
             }
@@ -292,6 +339,7 @@ impl NetworkRuntime {
                 .send_would_block
                 .fetch_add(1, Ordering::Relaxed);
         })?;
+        outbound.require_encryption = protect;
         let result = match target {
             SessionTarget::Tcp(sender) => sender.try_send(outbound),
             SessionTarget::Udp { sender, peer, .. } => {

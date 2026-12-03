@@ -24,8 +24,8 @@ func (q *pendingSends) stage(payload []byte) error {
 }
 
 // flush returns blocked=true only for native WouldBlock (-4). The caller must
-// resume positive-capacity polling before retrying; Writable alone is insufficient
-// for game scheduler capacity. send borrows bytes and must not mutate/reenter q.
+// resume positive-capacity polling before retrying; Writable does not reserve
+// game scheduler capacity. send borrows bytes and must not mutate/reenter q.
 // deadline bounds new attempts, not time spent inside a callback/native call.
 func (q *pendingSends) flush(deadline time.Time, send func([]byte) error) (bool, error) {
 	for len(q.items) != 0 {

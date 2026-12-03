@@ -77,40 +77,51 @@ impl GameRuntime {
     }
 
     pub(crate) fn track_clock_session(&self, session: Handle, client: bool) {
-        self.clock_trackers
+        let mut trackers = self.clock_trackers.lock().expect("clock table poisoned");
+        trackers.insert(
+            session,
+            if client {
+                ClockSyncTracker::new_client()
+            } else {
+                ClockSyncTracker::new_server()
+            },
+        );
+        // Server trackers retain reply rate limits, but never enter the probe schedule.
+        self.clock_due
             .lock()
-            .expect("clock table poisoned")
-            .insert(
-                session,
-                if client {
-                    ClockSyncTracker::new_client()
-                } else {
-                    ClockSyncTracker::new_server()
-                },
-            );
+            .expect("clock timers poisoned")
+            .set(session, client.then(Instant::now));
     }
 
     pub(crate) fn forget_clock_session(&self, session: Handle) {
-        self.clock_trackers
+        let mut trackers = self.clock_trackers.lock().expect("clock table poisoned");
+        trackers.remove(&session);
+        self.clock_due
             .lock()
-            .expect("clock table poisoned")
-            .remove(&session);
+            .expect("clock timers poisoned")
+            .set(session, None);
     }
 
     pub(crate) fn drive_clock_sync(&self) {
         let now = Instant::now();
         let spacing = (self.heartbeat_interval / 4)
             .clamp(Duration::from_millis(1), Duration::from_millis(250));
-        {
-            let mut next = self.clock_next_scan.lock().expect("clock scan poisoned");
-            if now < *next {
-                return;
-            }
-            *next = now + spacing;
-        }
         let random = SystemRandom::new();
         let mut trackers = self.clock_trackers.lock().expect("clock table poisoned");
-        for (&session, tracker) in trackers.iter_mut() {
+        let due = self
+            .clock_due
+            .lock()
+            .expect("clock timers poisoned")
+            .pop_due(now);
+        for session in due {
+            let Some(tracker) = trackers.get_mut(&session) else {
+                continue;
+            };
+            // Failed RNG/control admission remains scheduled with bounded retry spacing.
+            self.clock_due
+                .lock()
+                .expect("clock timers poisoned")
+                .set(session, now.checked_add(spacing));
             if !tracker.should_probe(now, self.heartbeat_interval, self.heartbeat_timeout) {
                 continue;
             }
@@ -132,6 +143,10 @@ impl GameRuntime {
                 .is_ok_and(|bytes| self.network.send_game_control(session, bytes).is_ok())
             {
                 tracker.mark_sent(nonce, t1_us, now);
+                self.clock_due.lock().expect("clock timers poisoned").set(
+                    session,
+                    tracker.next_deadline(now, self.heartbeat_interval, self.heartbeat_timeout),
+                );
                 self.clock_metrics
                     .probes_sent
                     .fetch_add(1, Ordering::Relaxed);
@@ -205,6 +220,14 @@ impl GameRuntime {
                     )
                     .is_some()
                 {
+                    self.clock_due.lock().expect("clock timers poisoned").set(
+                        event.session,
+                        tracker.next_deadline(
+                            Instant::now(),
+                            self.heartbeat_interval,
+                            self.heartbeat_timeout,
+                        ),
+                    );
                     self.clock_metrics.samples.fetch_add(1, Ordering::Relaxed);
                 } else {
                     // A delayed/replayed reply is not grounds to disconnect a healthy session.

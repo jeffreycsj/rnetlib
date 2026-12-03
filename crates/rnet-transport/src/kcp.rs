@@ -63,6 +63,7 @@ pub struct RustKcpEngine {
     observed_rtt: Option<Duration>,
     max_queued_bytes: usize,
     failed: bool,
+    dirty: bool,
     transmitted_sequences: HashSet<u32>,
     telemetry: Arc<Mutex<KcpTelemetry>>,
 }
@@ -199,9 +200,25 @@ impl RustKcpEngine {
             observed_rtt: None,
             max_queued_bytes,
             failed: false,
+            dirty: false,
             transmitted_sequences: HashSet::new(),
             telemetry: Arc::new(Mutex::new(KcpTelemetry::default())),
         })
+    }
+
+    /// A terminal engine must be retired by its endpoint even without another send.
+    pub(crate) fn terminal_error(&self) -> Option<ErrorCode> {
+        if self.inner.is_dead_link() {
+            Some(ErrorCode::Timeout)
+        } else if self.failed {
+            Some(ErrorCode::ProtocolError)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn needs_update(&self) -> bool {
+        self.dirty || self.inner.wait_snd() != 0
     }
 
     pub(crate) fn queued_bytes(&self) -> usize {
@@ -230,11 +247,12 @@ impl RustKcpEngine {
 
 impl KcpEngine for RustKcpEngine {
     fn input(&mut self, packet: &[u8], now_ms: u64) -> Result<()> {
-        if self.failed {
-            return Err(failed_engine());
+        if let Some(reason) = self.terminal_error() {
+            return Err(RnetError::new(reason, "KCP engine is terminal"));
         }
         validate_kcp_packet(packet, now_ms as u32, self.inner.mss())?;
         self.now_ms = now_ms;
+        self.dirty = true;
         match std::panic::catch_unwind(AssertUnwindSafe(|| self.inner.input(packet))) {
             Ok(result) => {
                 result.map_err(map_kcp_error)?;
@@ -261,8 +279,8 @@ impl KcpEngine for RustKcpEngine {
     }
 
     fn send(&mut self, payload: &[u8]) -> Result<()> {
-        if self.failed {
-            return Err(failed_engine());
+        if let Some(reason) = self.terminal_error() {
+            return Err(RnetError::new(reason, "KCP engine is terminal"));
         }
         if self
             .queued_bytes()
@@ -275,12 +293,13 @@ impl KcpEngine for RustKcpEngine {
             ));
         }
         self.inner.send(payload).map_err(map_kcp_error)?;
+        self.dirty = true;
         Ok(())
     }
 
     fn recv(&mut self, out: &mut BytesMut) -> Result<Option<usize>> {
-        if self.failed {
-            return Err(failed_engine());
+        if let Some(reason) = self.terminal_error() {
+            return Err(RnetError::new(reason, "KCP engine is terminal"));
         }
         let length = match std::panic::catch_unwind(AssertUnwindSafe(|| self.inner.peeksize())) {
             Ok(Ok(length)) => length,
@@ -304,18 +323,31 @@ impl KcpEngine for RustKcpEngine {
                     return Err(failed_engine());
                 }
             };
+        self.dirty = true;
         out.truncate(received);
         Ok(Some(received))
     }
 
     fn update(&mut self, now_ms: u64, output: &mut dyn FnMut(&[u8])) {
-        if self.failed {
+        if self.terminal_error().is_some() {
             return;
         }
         self.now_ms = now_ms;
-        if self.inner.update(self.now_ms as u32).is_err() {
+        let due = self.inner.check(self.now_ms as u32) == 0;
+        // Fresh input/send/receive-window work must not wait for the next periodic flush.
+        // Do not flush twice when update already ran it: fast-ACK accounting is stateful.
+        let updated = self.inner.update(self.now_ms as u32).and_then(|()| {
+            if self.dirty && !due {
+                self.inner.flush()
+            } else {
+                Ok(())
+            }
+        });
+        if updated.is_err() {
+            self.failed = true;
             return;
         }
+        self.dirty = false;
         let mut packets = self.output.0.lock().expect("KCP output queue poisoned");
         while let Some(packet) = packets.pop_front() {
             observe_push_segments(&packet, &mut self.transmitted_sequences, &self.telemetry);
@@ -386,7 +418,6 @@ fn validate_kcp_packet(mut packet: &[u8], now_ms: u32, maximum_payload: usize) -
     const ACK: u8 = 82;
     const WINDOW_PROBE: u8 = 83;
     const WINDOW_SIZE: u8 = 84;
-    const MAX_ACK_RTT_MS: u32 = 60_000;
     // Every engine created by this adapter uses a 128-segment receive window. Accepting a peer's
     // larger advertisement cannot improve throughput, but it can drive the dependency through
     // arithmetic states that a conforming peer can never produce.
@@ -457,9 +488,9 @@ fn validate_kcp_packet(mut packet: &[u8], now_ms: u32, maximum_payload: usize) -
                 u32::from_le_bytes(packet[8..12].try_into().expect("fixed KCP timestamp field"));
             let rtt = now_ms.wrapping_sub(timestamp) as i32;
             // ACK timestamps echo a timestamp we already emitted, so they cannot be in our
-            // future. Rejecting the negative half of the serial space also keeps malformed wire
-            // values away from the pinned dependency's checked signed subtraction.
-            if rtt < 0 || rtt as u32 > MAX_ACK_RTT_MS {
+            // future. Retain the serial-space ambiguity bound, but accept delayed valid ACKs;
+            // the vendored estimator uses widened averages and saturating RTO arithmetic.
+            if rtt < 0 {
                 return Err(RnetError::new(
                     ErrorCode::ProtocolError,
                     "KCP ACK timestamp is outside the safe RTT window",

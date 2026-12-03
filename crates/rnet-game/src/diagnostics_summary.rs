@@ -50,7 +50,7 @@ impl GameRuntime {
             "heartbeat_rtt",
             self.heartbeat_metrics_snapshot().rtt,
         );
-        for metric in self.network.latency_snapshot() {
+        for metric in self.latency_snapshot() {
             let name = match metric.kind {
                 LatencyKind::Connect => "connect",
                 LatencyKind::CryptoHandshake => "crypto_handshake",

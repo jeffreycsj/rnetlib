@@ -1,9 +1,8 @@
 use crate::runtime::NetworkRuntime;
-use crate::state::{publish_lifecycle, release_pending_session, session_event, Shared};
+use crate::state::{publish_lifecycle, release_session_route, session_event, Shared};
 use rnet_core::{ErrorCode, Event, EventType, Handle, Lifecycle, Result, RnetError};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep;
 
 impl Drop for NetworkRuntime {
     fn drop(&mut self) {
@@ -53,7 +52,7 @@ impl NetworkRuntime {
             .remove(session)
             .ok_or_else(|| RnetError::new(ErrorCode::InvalidHandle, "invalid session"))?;
         self.shared.latest.forget_session(session);
-        release_pending_session(&self.shared, &route);
+        release_session_route(&self.shared, session, &route);
         self.shared.metrics.record_session_closed(reason);
         route.target.request_cleanup(session);
         let mut event = session_event(EventType::SessionClosed, route.endpoint, session);
@@ -63,7 +62,7 @@ impl NetworkRuntime {
         Ok(())
     }
 
-    /// Stops accepting new sends/endpoints, waits up to `drain_timeout` for sessions to disappear,
+    /// Stops accepting new sends/endpoints, waits up to `drain_timeout` for admitted application writes,
     /// then closes remaining endpoints and marks the runtime stopped. Zero skips the wait.
     /// This wait is not a flush or peer-delivery guarantee, and shutdown work adds overhead.
     /// Repeated calls after stopping succeed; unrepresentable deadlines return `InvalidArgument`.
@@ -92,23 +91,13 @@ impl NetworkRuntime {
             }
         }
         if !drain_timeout.is_zero() {
-            let shared = Arc::clone(&self.shared);
-            self.runtime.block_on(async move {
-                let deadline = tokio::time::Instant::now() + drain_timeout;
-                while tokio::time::Instant::now() < deadline {
-                    if shared
-                        .sessions
-                        .lock()
-                        .expect("session table poisoned")
-                        .handles()
-                        .next()
-                        .is_none()
-                    {
-                        break;
-                    }
-                    sleep(Duration::from_millis(1)).await;
-                }
-            });
+            let deadline = std::time::Instant::now() + drain_timeout;
+            // Workers run on this library's own multithread runtime. Waiting here
+            // needs no nested Tokio executor, and idle live sessions are not work.
+            // This drains admitted application writes, not remote delivery/KCP ACKs.
+            while self.shared.send_budget.used() != 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         let endpoints: Vec<_> = self
             .shared
@@ -155,7 +144,7 @@ fn close_endpoint_sessions(shared: &Arc<Shared>, endpoint: Handle) {
     for session in handles {
         if let Some(route) = sessions.remove(session) {
             shared.latest.forget_session(session);
-            release_pending_session(shared, &route);
+            release_session_route(shared, session, &route);
             shared.metrics.record_session_closed(ErrorCode::Ok);
             let mut event = session_event(EventType::SessionClosed, endpoint, session);
             event.transport = Some(route.target.transport());

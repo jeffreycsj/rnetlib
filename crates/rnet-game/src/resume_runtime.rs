@@ -23,9 +23,9 @@ pub(crate) struct ResumeRuntimeState {
     pub(crate) tickets: ResumeRegistry,
     /// Server-side peer/version metadata, including candidates still awaiting readiness.
     pub(crate) server_sessions: HashMap<Handle, ServerSessionMeta>,
-    /// New candidate handle to consumed claim, retained while the application decides authorization.
+    /// New candidate to consumed claim, retained through authorization and security restoration.
     pub(crate) pending_server: HashMap<Handle, ResumeClaim>,
-    /// Old-to-new local handles after transport open and before new readiness publication.
+    /// Old-to-new reservation from ticket consumption through authorization and readiness.
     pub(crate) inflight_server: HashMap<Handle, Handle>,
     /// Old handles revoked while their claimed replacement was negotiating; blocks late READY.
     pub(crate) revoked_inflight: HashSet<Handle>,
@@ -75,6 +75,8 @@ impl GameRuntime {
     /// Tickets expire, are one-use and bind the client key, endpoint and selected version.
     /// Restarting the server runtime invalidates them; reauthorization is always required.
     /// Invalid identity/role, full ticket storage, stale handles or control backpressure fail.
+    /// A consumed claim reserves the identity until failure or takeover; reissue during that
+    /// interval returns `WouldBlock`, preventing competing authorized replacements.
     pub fn issue_resume_ticket(&self, session: Handle, identity: &[u8]) -> Result<()> {
         self.ensure_game_ready(session)?;
         let endpoint = self
@@ -86,6 +88,12 @@ impl GameRuntime {
             .ok_or_else(|| RnetError::new(ErrorCode::InvalidHandle, "game session closed"))?;
         let ticket = Zeroizing::new({
             let mut state = self.resume.lock().expect("resume state poisoned");
+            if state.inflight_server.contains_key(&session) {
+                return Err(RnetError::new(
+                    ErrorCode::WouldBlock,
+                    "session has a pending resume candidate",
+                ));
+            }
             let meta = state.server_sessions.get(&session).ok_or_else(|| {
                 RnetError::new(
                     ErrorCode::NotSupported,
@@ -95,7 +103,8 @@ impl GameRuntime {
             let peer_key = meta.peer_key;
             let protocol = meta.protocol;
             let ttl = state.ttl;
-            state.tickets.issue(
+            let security = self.network.session_security_state(session)?;
+            let ticket = state.tickets.issue(
                 ResumeScope {
                     endpoint,
                     session,
@@ -105,7 +114,9 @@ impl GameRuntime {
                 identity,
                 Instant::now(),
                 ttl,
-            )?
+            )?;
+            state.tickets.attach_security(&ticket, security);
+            ticket
         });
         let send = encode_control(ControlKind::Resume, &ticket, self.maximum_envelope_len)
             .and_then(|envelope| self.network.send_game_control(session, &envelope));

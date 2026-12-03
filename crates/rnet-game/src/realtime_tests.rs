@@ -55,7 +55,10 @@ fn latest_queue_enforces_key_and_byte_limits_without_losing_existing_value() {
             .code(),
         ErrorCode::WouldBlock
     );
-    assert_eq!(queue.pop_next().unwrap().payload.as_ref(), b"first");
+    let sent = queue.pop_next().unwrap();
+    assert_eq!(sent.payload.as_ref(), b"first");
+    assert_eq!(queue.snapshot().queued_bytes, 21);
+    queue.record_forwarded(&sent);
     assert_eq!(queue.snapshot().queued_bytes, 0);
     assert_eq!(queue.snapshot().admission_rejected, 2);
 }
@@ -102,4 +105,62 @@ fn empty_messages_and_high_churn_cannot_grow_the_pending_key_count() {
     assert_eq!(queue.snapshot().queued_messages, 2);
     assert_eq!(queue.snapshot().queued_bytes, 32);
     assert_eq!(queue.snapshot().replaced, 9_999);
+}
+
+#[test]
+fn in_flight_latest_keeps_budget_until_transport_accepts_or_requeues() {
+    let mut q = LatestQueue::new(20, 20, 2).unwrap();
+    q.enqueue(1, 1, Bytes::from_static(b"last"), None).unwrap();
+    let pending = q.pop_next().unwrap();
+    assert_eq!(
+        q.enqueue(2, 2, Bytes::from_static(b"fill"), None)
+            .unwrap_err()
+            .code(),
+        ErrorCode::WouldBlock
+    );
+    q.requeue(pending);
+    assert_eq!(q.snapshot().backpressure_dropped, 0);
+    assert_eq!(q.pop_next().unwrap().payload, b"last"[..]);
+}
+
+#[test]
+fn writable_uses_retained_inflight_reservations_and_replacement_credit() {
+    let mut queue = LatestQueue::new(40, 40, 2).unwrap();
+    queue
+        .enqueue(1, 1, Bytes::from_static(b"last"), None)
+        .unwrap();
+    queue
+        .enqueue(1, 2, Bytes::from_static(b"last"), None)
+        .unwrap();
+    assert_eq!(
+        queue
+            .enqueue(1, 1, Bytes::from_static(b"larger"), None)
+            .unwrap_err()
+            .code(),
+        ErrorCode::WouldBlock
+    );
+    let in_flight = queue.pop_next().unwrap();
+    assert_eq!(queue.take_writable(), None);
+    queue.record_forwarded(&in_flight);
+    // The remaining 20-byte snapshot still owns its reservation; the rejected 22 bytes cannot fit.
+    assert_eq!(queue.take_writable(), None);
+    let next = queue.pop_next().unwrap();
+    queue.record_forwarded(&next);
+    assert_eq!(queue.take_writable(), Some(1));
+    assert_eq!(queue.take_writable(), None);
+    queue
+        .enqueue(1, 1, Bytes::from_static(b"last"), None)
+        .unwrap();
+    queue
+        .enqueue(1, 2, Bytes::from_static(b"last"), None)
+        .unwrap();
+    assert!(queue
+        .enqueue(1, 1, Bytes::from_static(b"larger"), None)
+        .is_err());
+    queue.enqueue(1, 2, Bytes::new(), None).unwrap();
+    assert_eq!(
+        queue.take_writable(),
+        Some(1),
+        "same-key retry needs only incremental bytes"
+    );
 }

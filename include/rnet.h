@@ -39,7 +39,7 @@
 /**
  * Exact SDK/native ABI layout identifier, not the application protocol version.
  */
-#define RNET_ABI_VERSION 4
+#define RNET_ABI_VERSION 5
 
 /**
  * Success; no local library error.
@@ -638,7 +638,7 @@ struct rnet_config {
    */
   uint32_t event_queue_capacity;
   /**
-   * Positive outbound command queue capacity in entries.
+   * Positive application queue capacity; internal controls have a separate 64-slot lane.
    */
   uint32_t write_queue_capacity;
   /**
@@ -654,11 +654,11 @@ struct rnet_config {
    */
   uint64_t max_event_bytes;
   /**
-   * Positive runtime-wide send byte budget including framing reservations.
+   * Application send-byte ceiling including framing; controls have 64 KiB extra runtime headroom.
    */
   uint64_t max_runtime_queued_bytes;
   /**
-   * Positive per-session send budget, at most max_runtime_queued_bytes.
+   * Application session-byte ceiling, at most max_runtime_queued_bytes; controls have 4 KiB extra headroom.
    */
   uint64_t max_session_queued_bytes;
   /**
@@ -733,6 +733,89 @@ struct rnet_config {
    * Positive runtime-wide pending-handshake admission cap.
    */
   uint32_t max_pending_handshakes;
+  /**
+   * Positive complete TCP record write deadline in milliseconds; partial progress does not extend it.
+   */
+  uint64_t tcp_write_timeout_ms;
+  /**
+   * Positive established TCP complete-record inactivity limit in milliseconds.
+   */
+  uint64_t tcp_idle_timeout_ms;
+};
+
+/**
+ * Initialize with rnet_game_quality_policy_init, then override thresholds.
+ * Copied during runtime creation; all fields are explicit, including zero ceilings.
+ */
+struct rnet_game_quality_policy {
+  /**
+   * Exact sizeof this layout.
+   */
+  uint32_t struct_size;
+  /**
+   * Must equal RNET_ABI_VERSION.
+   */
+  uint32_t abi_version;
+  /**
+   * Positive authenticated heartbeat sample minimum before grading.
+   */
+  uint64_t minimum_rtt_samples;
+  /**
+   * Recent UDP positions needed for loss grading, 1..64.
+   */
+  uint32_t minimum_udp_packets;
+  /**
+   * Recent KCP transmissions needed for retransmission grading, 1..128.
+   */
+  uint32_t minimum_kcp_segments;
+  /**
+   * Inclusive excellent rtt ceiling in microseconds; excellent <= good <= fair. Zero is valid.
+   */
+  uint64_t excellent_rtt_us;
+  /**
+   * Inclusive good rtt ceiling in microseconds; excellent <= good <= fair. Zero is valid.
+   */
+  uint64_t good_rtt_us;
+  /**
+   * Inclusive fair rtt ceiling in microseconds; excellent <= good <= fair. Zero is valid.
+   */
+  uint64_t fair_rtt_us;
+  /**
+   * Inclusive excellent jitter ceiling in microseconds; excellent <= good <= fair. Zero is valid.
+   */
+  uint64_t excellent_jitter_us;
+  /**
+   * Inclusive good jitter ceiling in microseconds; excellent <= good <= fair. Zero is valid.
+   */
+  uint64_t good_jitter_us;
+  /**
+   * Inclusive fair jitter ceiling in microseconds; excellent <= good <= fair. Zero is valid.
+   */
+  uint64_t fair_jitter_us;
+  /**
+   * Inclusive excellent udp_loss ratio in thousandths, 0..1000; thresholds must be ordered.
+   */
+  uint32_t excellent_udp_loss_per_mille;
+  /**
+   * Inclusive good udp_loss ratio in thousandths, 0..1000; thresholds must be ordered.
+   */
+  uint32_t good_udp_loss_per_mille;
+  /**
+   * Inclusive fair udp_loss ratio in thousandths, 0..1000; thresholds must be ordered.
+   */
+  uint32_t fair_udp_loss_per_mille;
+  /**
+   * Inclusive excellent kcp_retransmission ratio in thousandths, 0..1000; thresholds must be ordered.
+   */
+  uint32_t excellent_kcp_retransmission_per_mille;
+  /**
+   * Inclusive good kcp_retransmission ratio in thousandths, 0..1000; thresholds must be ordered.
+   */
+  uint32_t good_kcp_retransmission_per_mille;
+  /**
+   * Inclusive fair kcp_retransmission ratio in thousandths, 0..1000; thresholds must be ordered.
+   */
+  uint32_t fair_kcp_retransmission_per_mille;
 };
 
 /**
@@ -807,6 +890,18 @@ struct rnet_game_config {
    * Optional async logger descriptor, copied at creation; userdata lives until destroy returns.
    */
   const struct rnet_logger *logger;
+  /**
+   * Resume ticket TTL in milliseconds; zero selects 30000, otherwise 1..300000.
+   */
+  uint64_t resume_ticket_ttl_ms;
+  /**
+   * Outstanding single-runtime resume ticket cap; zero selects 65536.
+   */
+  uint64_t max_resume_tickets;
+  /**
+   * NULL selects defaults; otherwise complete initialized thresholds copied at creation.
+   */
+  const struct rnet_game_quality_policy *quality_policy;
 };
 
 /**
@@ -835,6 +930,8 @@ struct rnet_client_security {
   struct rnet_slice expected_server_public_key;
   /**
    * Optional server-key trust callback; overrides the exact public-key pin.
+   * May run concurrently; return promptly, do not unwind or wait for poll, and never
+   * call runtime stop/destroy from this callback. Nonzero accepts; zero rejects.
    */
   uint32_t (*verify_server)(void *user_data, const uint8_t *public_key, size_t public_key_len);
   /**
@@ -1321,6 +1418,48 @@ struct rnet_game_buffer {
 };
 
 /**
+ * Approximate histogram percentiles; microseconds, with sample_count indicating availability.
+ */
+struct rnet_latency_metric {
+  /**
+   * Output layout size in bytes, written by the library.
+   */
+  uint32_t struct_size;
+  /**
+   * RNET_LATENCY_* operation sampled; units below are microseconds.
+   */
+  uint32_t kind;
+  /**
+   * Samples represented; zero means unavailable, not measured zero latency.
+   */
+  uint64_t sample_count;
+  /**
+   * Estimated median latency; histogram bucket approximation.
+   */
+  uint64_t p50_us;
+  /**
+   * Estimated 90th percentile latency.
+   */
+  uint64_t p90_us;
+  /**
+   * Estimated 95th percentile latency.
+   */
+  uint64_t p95_us;
+  /**
+   * Estimated 99th percentile latency.
+   */
+  uint64_t p99_us;
+  /**
+   * Estimated 99.9th percentile latency.
+   */
+  uint64_t p999_us;
+  /**
+   * Largest sampled duration; concurrent snapshots are not atomic across all fields.
+   */
+  uint64_t max_us;
+};
+
+/**
  * Borrowed event data stays valid until the corresponding buffer token is released.
  * `data` is the message, join ticket, resume ticket, or resume identity; `aux_data`
  * holds the resume request's separate join ticket. Callers must release both tokens.
@@ -1553,6 +1692,19 @@ struct rnet_game_client_config {
    * Authenticated application-defined capability bits; zero none, not library feature grants.
    */
   uint64_t capabilities;
+  /**
+   * Optional numeric local IP. Empty requires bind_port=0 and lets the OS choose.
+   * An explicit bind is preserved and DNS candidates are restricted to its IP family.
+   */
+  struct rnet_slice bind_host;
+  /**
+   * Local port; zero requests an ephemeral port. Requires nonempty bind_host if nonzero.
+   */
+  uint16_t bind_port;
+  /**
+   * Reserved; must be zero.
+   */
+  uint16_t reserved4;
 };
 
 /**
@@ -1752,48 +1904,6 @@ struct rnet_metrics {
 };
 
 /**
- * Approximate histogram percentiles; microseconds, with sample_count indicating availability.
- */
-struct rnet_latency_metric {
-  /**
-   * Output layout size in bytes, written by the library.
-   */
-  uint32_t struct_size;
-  /**
-   * RNET_LATENCY_* operation sampled; units below are microseconds.
-   */
-  uint32_t kind;
-  /**
-   * Samples represented; zero means unavailable, not measured zero latency.
-   */
-  uint64_t sample_count;
-  /**
-   * Estimated median latency; histogram bucket approximation.
-   */
-  uint64_t p50_us;
-  /**
-   * Estimated 90th percentile latency.
-   */
-  uint64_t p90_us;
-  /**
-   * Estimated 95th percentile latency.
-   */
-  uint64_t p95_us;
-  /**
-   * Estimated 99th percentile latency.
-   */
-  uint64_t p99_us;
-  /**
-   * Estimated 99.9th percentile latency.
-   */
-  uint64_t p999_us;
-  /**
-   * Largest sampled duration; concurrent snapshots are not atomic across all fields.
-   */
-  uint64_t max_us;
-};
-
-/**
  * Optional transport trace metadata; zero-initialize then set the exact ABI header.
  */
 struct rnet_send_options {
@@ -1818,6 +1928,11 @@ struct rnet_send_options {
    */
   uint32_t reserved;
 };
+
+/**
+ * Explicit quality thresholds; initialize before overriding fields.
+ */
+typedef struct rnet_game_quality_policy rnet_game_quality_policy_t;
 
 /**
  * Logging callback: user_data is the registered context; timestamp_unix_ms is UTC
@@ -2219,6 +2334,17 @@ int32_t rnet_game_rekey(uint64_t runtime, uint64_t session);
 int32_t rnet_game_security_set(uint64_t runtime, uint64_t session, uint32_t encrypted);
 
 /**
+ * Attempts at most capacity ordinary/priority messages; reports transport admissions,
+ * not delivery. Backpressure retains pending work. Zero validates the handle without
+ * sending. Does not drive timers or consume events; continue positive-capacity poll.
+ * May wait for the game poll lock. Errors zero out_forwarded except when it is null.
+ *
+ * # Safety
+ * out_forwarded must point to aligned writable size_t storage for this call.
+ */
+int32_t rnet_game_flush_scheduled(uint64_t runtime, size_t capacity, size_t *out_forwarded);
+
+/**
  * Changes poll-driven cumulative game latency logs; zero disables them.
  * Sets poll-driven cumulative game log interval_ms (default 30000); zero disables.
  */
@@ -2290,6 +2416,29 @@ int32_t rnet_game_scheduled_queue_snapshot(uint64_t runtime, struct rnet_game_sc
  * Release its nonzero token with rnet_game_buffer_release; does not reset counters.
  */
 int32_t rnet_game_prometheus_snapshot(uint64_t runtime, struct rnet_game_buffer *out);
+
+/**
+ * Returns game-runtime transport/log-callback latency histograms, measured in microseconds.
+ * This is not heartbeat RTT or end-to-end business latency. Zero samples means unavailable.
+ * capacity=0 only queries required count and never drains; positive insufficient capacity
+ * fails without rotating windows. drain_window=0 reads lifetime totals; nonzero drains the
+ * independent interval histograms, without changing lifetime totals. Kinds rotate separately.
+ *
+ * # Safety
+ * out_count must be writable; metrics must hold capacity aligned entries when capacity > 0.
+ */
+int32_t rnet_game_latency_snapshot(uint64_t runtime,
+                                   struct rnet_latency_metric *metrics,
+                                   size_t capacity,
+                                   size_t *out_count,
+                                   uint32_t drain_window);
+
+/**
+ * Writes the current default thresholds and exact layout header.
+ * # Safety
+ * out must point to aligned writable storage for the complete current structure.
+ */
+int32_t rnet_game_quality_policy_init(struct rnet_game_quality_policy *out);
 
 /**
  * # Safety

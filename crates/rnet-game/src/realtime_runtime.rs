@@ -50,6 +50,10 @@ impl GameRuntime {
                 RnetError::new(ErrorCode::MessageTooLarge, "game snapshot length overflow")
             })?;
         self.network.validate_payload_len(session, envelope_len)?;
+        let protect = self
+            .network
+            .session_security_state(session)?
+            .requires_encryption();
         // Closing a session removes its ready marker before clearing pending snapshots.
         // Keep that marker read-locked through insertion so a racing close cannot leave a
         // snapshot behind after its cleanup has completed.
@@ -58,7 +62,13 @@ impl GameRuntime {
                 self.realtime
                     .lock()
                     .expect("realtime queue poisoned")
-                    .enqueue(session, key, Bytes::copy_from_slice(payload), tick)
+                    .enqueue_with_protection(
+                        session,
+                        key,
+                        Bytes::copy_from_slice(payload),
+                        tick,
+                        protect,
+                    )
                     .map(|_| ())
             })
             .unwrap_or_else(|| {
@@ -99,15 +109,16 @@ impl GameRuntime {
                 message.key,
                 &message.payload,
                 message.tick,
+                message.require_encryption,
             );
             let mut queue = self.realtime.lock().expect("realtime queue poisoned");
             match result {
                 Ok(()) => {
-                    queue.record_forwarded();
+                    queue.record_forwarded(&message);
                     forwarded += 1;
                 }
                 Err(error) if error.code() == ErrorCode::WouldBlock => queue.requeue(message),
-                Err(_) => queue.record_send_failed(),
+                Err(_) => queue.record_send_failed(&message),
             }
         }
         forwarded

@@ -22,7 +22,7 @@ python3 -B scripts/release_evidence.py run --gate check \
 ```
 
 The suite serially runs `check` (including Loom), Go race with rebuilt native
-archives, Rust 1.85, fuzz compilation, ASan fuzz smoke, Miri, dependency checks,
+archives, Rust 1.87, fuzz compilation, ASan fuzz smoke, Miri, dependency checks,
 packaging and actual packaged C/C++11/Go/C# TCP/UDP/KCP examples. It uses existing
 Make targets rather than defining a second test suite. Provision the documented
 nightly, cargo-fuzz, cargo-audit/cargo-deny, native compilers and .NET before use;
@@ -37,7 +37,7 @@ silently re-resolve them. Policy-permitted duplicate-version warnings remain vis
 Any failed check stops this gate. This covers the fuzz harness dependencies as well as
 the shipped library; it does not constitute an independent dependency security audit.
 The gate also audits the pinned Snow and KCP upstream registry identities, then
-verifies the manifest-only Snow source import and both effective crypto dependency
+verifies the pinned Snow import and exact reviewed contributory-DH patch and both effective crypto dependency
 graphs. This prevents a local package rename or a root-only override from hiding
 an affected dependency. The independent Rust consumer repeats graph validation.
 

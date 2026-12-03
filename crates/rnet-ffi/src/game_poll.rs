@@ -67,6 +67,9 @@ pub extern "C" fn rnet_game_buffer_release(runtime: u64, token: u64) -> i32 {
 /// stop/destroy may not be called from logger callbacks.
 pub extern "C" fn rnet_game_runtime_stop(runtime: u64, drain_timeout_ms: u32) -> i32 {
     ffi_status(|| {
+        if crate::registry::IN_VERIFY_CALLBACK.with(Cell::get) {
+            return invalid_state("shutdown cannot be called from a server verifier callback");
+        }
         if IN_LOG_CALLBACK.with(Cell::get) {
             return invalid_state("cannot stop a game runtime from a logger callback");
         }
@@ -85,6 +88,9 @@ pub extern "C" fn rnet_game_runtime_stop(runtime: u64, drain_timeout_ms: u32) ->
 /// Only success invalidates handle; serialize lifetime changes and retry after resolving errors.
 pub extern "C" fn rnet_game_runtime_destroy(runtime: u64) -> i32 {
     ffi_status(|| {
+        if crate::registry::IN_VERIFY_CALLBACK.with(Cell::get) {
+            return invalid_state("shutdown cannot be called from a server verifier callback");
+        }
         if IN_LOG_CALLBACK.with(Cell::get) {
             return invalid_state("cannot destroy a game runtime from a logger callback");
         }

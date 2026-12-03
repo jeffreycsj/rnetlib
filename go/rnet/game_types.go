@@ -45,6 +45,13 @@ type GameSendOptions struct {
 // GameConfig is copied at construction; its zero value selects default game limits.
 // It cannot reconfigure a live runtime. Use explicit runtime operations for security/logging changes.
 type GameConfig struct {
+	// ResumeTicketTTL duration for single-runtime tickets. Zero selects 30s;
+	// explicit values must be at least 1ms and at most 300s, truncated to milliseconds.
+	ResumeTicketTTL time.Duration
+	// MaxResumeTickets outstanding ticket cap; zero selects 65536.
+	MaxResumeTickets uint64
+	// QualityPolicy nil selects defaults; non-nil copied and fully validated at creation.
+	QualityPolicy *GameQualityPolicy
 	// HeartbeatInterval probe interval, truncated to whole milliseconds. Both resulting heartbeat values zero select 5s/15s defaults; negative or uint32-ms overflow rejected.
 	HeartbeatInterval time.Duration
 	// HeartbeatTimeout ack timeout, truncated to milliseconds. If either heartbeat value is nonzero, both must be positive and timeout at least interval.

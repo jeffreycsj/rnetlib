@@ -34,6 +34,7 @@ fn credentials_are_not_in_debug_output() {
     };
     assert!(!format!("{client:?}").contains(&secret_debug));
     let host = HostClientConfig {
+        bind_addr: None,
         transport: Transport::Tcp,
         host: "localhost".into(),
         port: 1,
@@ -55,6 +56,7 @@ fn credentials_are_not_in_debug_output() {
     };
     assert!(!format!("{game_client:?}").contains(&secret_debug));
     let game_host = GameHostClientConfig {
+        bind_addr: None,
         transport: Transport::Tcp,
         host: "localhost".into(),
         port: 1,
@@ -150,6 +152,7 @@ fn exercise_authorized_resume(transport: Transport) {
         runtime
             .connect_host_resume(
                 GameHostClientConfig {
+                    bind_addr: None,
                     transport,
                     host: "localhost".to_string(),
                     port: addr.port(),

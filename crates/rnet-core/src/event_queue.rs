@@ -51,7 +51,14 @@ impl EventQueue {
 
     /// Attempts immediate admission, taking ownership of `event` even on failure.
     /// Count/byte exhaustion or byte-addition overflow returns `WouldBlock`; no old event is evicted.
-    pub fn try_push(&self, mut event: Event) -> Result<()> {
+    pub fn try_push(&self, event: Event) -> Result<()> {
+        self.try_push_owned(event)
+            .map_err(|_| RnetError::new(ErrorCode::WouldBlock, "event queue is full"))
+    }
+
+    /// Attempts admission while returning the original event on count/byte exhaustion.
+    /// Retrying consumers can retain payload ownership without allocating a clone per attempt.
+    pub fn try_push_owned(&self, mut event: Event) -> std::result::Result<(), Event> {
         let mut queue = self.0.queue.lock().expect("event queue poisoned");
         let mut queued_bytes = self
             .0
@@ -63,7 +70,7 @@ impl EventQueue {
                 .checked_add(event.data.len())
                 .is_none_or(|total| total > self.0.byte_capacity)
         {
-            return Err(RnetError::new(ErrorCode::WouldBlock, "event queue is full"));
+            return Err(event);
         }
         *queued_bytes += event.data.len();
         event.queued_at = Instant::now();

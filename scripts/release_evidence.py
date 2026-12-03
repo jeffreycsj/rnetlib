@@ -21,7 +21,7 @@ START_AVAILABLE = MIN_AVAILABLE + 4 * 1024**3
 GATES = {
     "check": ["make", "-j1", "check"],
     "go-race": ["make", "-j1", "go-race"],
-    "msrv": ["make", "-j1", "msrv-check", "RNET_MSRV=1.85.0"],
+    "msrv": ["make", "-j1", "msrv-check", "RNET_MSRV=1.87.0"],
     "fuzz-build": ["cargo", "check", "--locked", "--manifest-path", "fuzz/Cargo.toml", "--bins"],
     "fuzz-asan": ["make", "-j1", "fuzz-asan-smoke"],
     "miri": ["make", "-j1", "miri-test"],

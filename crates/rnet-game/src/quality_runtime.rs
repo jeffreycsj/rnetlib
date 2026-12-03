@@ -85,6 +85,7 @@ impl GameRuntime {
         session: Handle,
         payload: &[u8],
         options: GameSendOptions,
+        protect: bool,
     ) -> Result<()> {
         self.ensure_game_ready(session)?;
         let udp = self
@@ -104,12 +105,13 @@ impl GameRuntime {
                 state.next_outbound_sequence,
                 self.maximum_envelope_len,
             )?;
-            self.network.send_with_options(
+            self.network.send_with_protection(
                 session,
                 &envelope,
                 SendOptions {
                     correlation_id: options.correlation_id,
                 },
+                protect,
             )?;
             state.next_outbound_sequence = state.next_outbound_sequence.wrapping_add(1);
             return Ok(());
@@ -120,12 +122,13 @@ impl GameRuntime {
             options.tick,
             self.maximum_envelope_len,
         )?;
-        self.network.send_with_options(
+        self.network.send_with_protection(
             session,
             &envelope,
             SendOptions {
                 correlation_id: options.correlation_id,
             },
+            protect,
         )
     }
 
@@ -137,6 +140,7 @@ impl GameRuntime {
         key: u64,
         payload: &[u8],
         tick: Option<u32>,
+        protect: bool,
     ) -> Result<()> {
         if self
             .udp_sessions
@@ -154,11 +158,13 @@ impl GameRuntime {
                     priority: crate::GamePriority::Normal,
                     expires_after: None,
                 },
+                protect,
             );
         }
         self.ensure_game_ready(session)?;
         let envelope = encode_application(payload, None, tick, self.maximum_envelope_len)?;
-        self.network.send_payload_latest(session, key, &envelope)?;
+        self.network
+            .send_latest_with_protection(session, key, &envelope, protect)?;
         Ok(())
     }
 

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- This project wraps previously verified binaries. The explicit nuspec avoids
+       generating assembly references from an unrelated, empty build output. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <NuspecFile>RNet.Game.nuspec</NuspecFile>
+    <NoBuild>true</NoBuild>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

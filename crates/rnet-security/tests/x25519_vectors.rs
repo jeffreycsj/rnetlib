@@ -29,3 +29,41 @@ fn identity_restore_and_noise_dh_match_rfc7748() {
         assert_eq!(actual, shared);
     }
 }
+
+#[test]
+fn noise_dh_rejects_noncontributory_peers_without_returning_key_material() {
+    let mut dh = DefaultResolver.resolve_dh(&DHChoice::Curve25519).unwrap();
+    dh.set(&[42; 32]);
+    let mut one = [0; 32];
+    one[0] = 1;
+    let mut prime = [0xff; 32];
+    prime[0] = 0xed;
+    prime[31] = 0x7f;
+    let mut masked_zero = [0; 32];
+    masked_zero[31] = 0x80;
+    for peer in [[0; 32], one, prime, masked_zero] {
+        let mut output = [0xaa; 32];
+        assert!(
+            dh.dh(&peer, &mut output).is_err(),
+            "low-order peer accepted: {peer:?}"
+        );
+        assert_eq!(output, [0xaa; 32], "failed DH must not expose a shared key");
+    }
+}
+
+#[test]
+fn noise_dh_preserves_rfc7748_noncanonical_input_semantics() {
+    let mut dh = DefaultResolver.resolve_dh(&DHChoice::Curve25519).unwrap();
+    dh.set(&[0; 32]); // The scalar is clamped; this is not an all-zero shared secret.
+    let mut canonical = [0; 32];
+    canonical[0] = 9;
+    let mut equivalent = [0xff; 32];
+    equivalent[0] = 0xf6;
+    equivalent[31] = 0x7f;
+    let mut expected = [0; 32];
+    let mut actual = [0; 32];
+    dh.dh(&canonical, &mut expected).unwrap();
+    dh.dh(&equivalent, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    assert_ne!(actual, [0; 32]);
+}

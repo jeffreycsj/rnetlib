@@ -54,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial_security: SecurityMode::Encrypted,
     })?;
     let client = runtime.connect_host(HostClientConfig {
+        bind_addr: None,
         transport,
         host: "localhost".to_owned(),
         port: runtime.endpoint_local_addr(listener)?.port(),

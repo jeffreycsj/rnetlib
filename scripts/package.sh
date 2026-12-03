@@ -55,6 +55,7 @@ install -m 0644 examples/cpp/game_quickstart.cpp examples/cpp/game_quickstart_su
 install -m 0644 docs/adversarial-review.md "${destination}/docs/adversarial-review.md"
 install -m 0644 docs/dependency-review.md "${destination}/docs/dependency-review.md"
 install -m 0644 docs/game-production-qualification.md "${destination}/docs/game-production-qualification.md"
+install -m 0644 docs/github-packages.md "${destination}/docs/github-packages.md"
 install -m 0644 docs/getting-started.md "${destination}/docs/getting-started.md"
 install -m 0644 docs/generated-c-header.md "${destination}/docs/generated-c-header.md"
 install -m 0644 docs/release-evidence.md "${destination}/docs/release-evidence.md"

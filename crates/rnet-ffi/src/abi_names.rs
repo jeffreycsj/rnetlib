@@ -81,3 +81,6 @@ pub type RnetEndpoint = u64;
 
 /// Runtime-local peer handle used for send/auth/security operations.
 pub type RnetSession = u64;
+
+/// Explicit quality thresholds; initialize before overriding fields.
+pub type RnetGameQualityPolicyT = crate::game_policy::RnetGameQualityPolicy;

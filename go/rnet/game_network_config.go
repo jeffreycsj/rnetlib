@@ -33,6 +33,8 @@ func gameNetworkConfig(config Config) (C.rnet_config_t, error) {
 	native.handshake_rate_per_ip = C.uint32_t(config.HandshakeRatePerIP)
 	native.handshake_burst_per_ip = C.uint32_t(config.HandshakeBurstPerIP)
 	native.ipv6_admission_prefix_bits = C.uint32_t(config.IPv6AdmissionPrefixBits)
+	native.tcp_write_timeout_ms = C.uint64_t(max(config.TCPWriteTimeout.Milliseconds(), 0))
+	native.tcp_idle_timeout_ms = C.uint64_t(max(config.TCPIdleTimeout.Milliseconds(), 0))
 	native.handshake_timeout_ms = C.uint64_t(max(config.HandshakeTimeout.Milliseconds(), 0))
 	native.connect_timeout_ms = C.uint64_t(max(config.ConnectTimeout.Milliseconds(), 0))
 	native.dns_timeout_ms = C.uint64_t(max(config.DNSTimeout.Milliseconds(), 0))

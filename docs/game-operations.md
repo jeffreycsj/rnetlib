@@ -40,8 +40,8 @@
 | `rnet_session_closed_total{reason_code=...}` | counter | 包括建立失败，不仅已 Ready 会话；原因是 SDK ErrorCode 的负值 |
 | `rnet_game_heartbeat_timeouts_total` | counter | 触发关会话请求，不是物理丢包计数 |
 | `rnet_game_logger_enabled` / `*_dropped_total` / `*_sink_panics_total` | enabled 是 gauge，其余 counter | 默认可不配置 logger；生产排障应显式配置并监测丢日志 |
-| `rnet_game_heartbeat_rtt_us{quantile=...}` | gauge，微秒 | 生命周期累计近似百分位；配套 `rnet_game_heartbeat_rtt_samples_total` |
-| `rnet_latency_us{kind=...,quantile=...}` | gauge，微秒 | kind 4=发送队列、5=事件队列、7=KCP tick 延迟；配套 `rnet_latency_samples_total{kind=...}` |
+| `rnet_game_heartbeat_rtt_seconds{quantile=...}` | summary，秒 | 生命周期累计近似百分位；配套 `rnet_game_heartbeat_rtt_samples_total` |
+| `rnet_latency_seconds{kind=...,quantile=...}` | summary，秒 | kind 4=发送队列、5=事件队列、7=KCP tick 延迟；配套 `rnet_latency_samples_total{kind=...}` |
 
 `*_total` 在 runtime 重建时归零；用 `rate` / `increase` 处理重置，**先对每条 counter 求变化，再按需要聚合**，不要先 sum 再 rate。零样本表示未采样，不是零延迟。以下查询保留实例/运行时隔离：
 
@@ -50,13 +50,13 @@
 rate(rnet_events_dropped_total{job="rnet-game"}[5m])
 
 # 生命周期心跳 P95，换成 0.99 可看 P99；微秒换算为毫秒。
-rnet_game_heartbeat_rtt_us{job="rnet-game",quantile="0.95"} / 1000
+rnet_game_heartbeat_rtt_seconds{job="rnet-game",quantile="0.95"} * 1000
 
 # 关闭原因保留 reason_code，排查前不要把错误原因全部聚合掉。
 increase(rnet_session_closed_total{job="rnet-game"}[5m])
 
 # KCP 维护 tick 延迟，不能称作网络 RTT。
-rnet_latency_us{job="rnet-game",kind="7",quantile="0.99"} / 1000
+rnet_latency_seconds{job="rnet-game",kind="7",quantile="0.99"} * 1000
 ```
 
 导出的百分位是约 2 的幂直方图桶估计，没有导出 Prometheus `_bucket`，不能对它们使用 `histogram_quantile`。`increase(samples[5m])` 只判断近期确有新采样，**不会把累计 P99 变成五分钟 P99**，旧慢样本仍可能影响告警。生产 SLO 如要求时间窗口：由单一采集者调用 `drain_latency_window()` / `drain_heartbeat_rtt_window()`，或宿主另外记录业务端到端直方图；其他读者不可再次 drain 同一个共享窗口。窗口读取并非跨所有 bucket 的原子时间切片。
@@ -136,3 +136,5 @@ promtool test rules alerts.test.json outcomes.test.json
 `make check` 和包验证都要求 promtool，缺失即失败，不跳过。CI 固定校验了官方 2.55.1 归档 SHA256，并且只提取离线 promtool；这是测试基线，不是推荐部署该旧版 Prometheus 服务。部署方仍须用实际监控栈版本再次验证。规则测试包括 8 组正反场景；Rust 测试通过真实 runtime 核对导出 selector，Python 检查规则引用是否在该契约内。
 
 参考：[Prometheus 规则单测](https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/)、[counter 变化函数](https://prometheus.io/docs/prometheus/latest/querying/functions/)、[向量匹配](https://prometheus.io/docs/prometheus/latest/querying/operators/)。本库单位、累计/窗口及丢弃语义以本仓库实现契约为准。
+
+当前修复将 Prometheus 延迟名从 `_us` 改为 `_seconds`（值除以 1,000,000），TYPE 为 summary；最大值独立使用 `_max_seconds` gauge，samples_total 计数保留。更新自建面板的名称和阈值。Rust/C ABI 延迟结构仍为微秒。

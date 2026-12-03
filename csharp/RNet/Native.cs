@@ -4,11 +4,13 @@ namespace RNet;
 
 internal static unsafe partial class Native
 {
-    internal const uint AbiVersion = 4;
+    internal const uint AbiVersion = 5;
     private const string Library = "rnet";
     internal static void CheckAbi() {
         if (rnet_abi_version() != AbiVersion) throw new NotSupportedException("RNet SDK/native ABI mismatch; rebuild and deploy together");
     }
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int rnet_game_profile_defaults(uint profile, out uint transport, out uint encrypted);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern uint rnet_abi_version();
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern nint rnet_last_error_message();
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_keypair_generate(Key* key);
@@ -27,6 +29,8 @@ internal static unsafe partial class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_game_send_ex(ulong runtime, ulong session, Slice payload, SendOptions* options);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_game_send_latest(ulong runtime, ulong session, ulong key, Slice payload);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_game_send_latest_with_tick(ulong runtime, ulong session, ulong key, Slice payload, uint tick);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_game_latency_snapshot(ulong runtime, LatencyMetric* metrics, nuint capacity, out nuint count, uint drain);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_game_flush_scheduled(ulong runtime, nuint capacity, out nuint forwarded);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_game_flush_realtime(ulong runtime, nuint capacity, out nuint forwarded);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_game_session_close(ulong runtime, ulong session);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rnet_game_endpoint_close(ulong runtime, ulong endpoint);

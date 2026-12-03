@@ -147,6 +147,15 @@ unsafe fn create_game_runtime_from_config(
             Duration::from_millis(u64::from(config.heartbeat_timeout_ms)),
         );
     }
+    if config.resume_ticket_ttl_ms != 0 {
+        settings.resume_ticket_ttl = Duration::from_millis(config.resume_ticket_ttl_ms);
+    }
+    settings.max_resume_tickets =
+        usize_override(config.max_resume_tickets, settings.max_resume_tickets)?;
+    if !config.quality_policy.is_null() {
+        settings.quality_policy =
+            unsafe { crate::registry::read_config(config.quality_policy) }?.policy()?;
+    }
     let ffi_identity = Arc::new(AtomicU64::new(0));
     let game_logger = unsafe { build_game_logger(logger, Arc::clone(&ffi_identity)) }?;
     let runtime = if client.is_null() {
@@ -180,6 +189,7 @@ unsafe fn client_security(client: RnetClientSecurity) -> Result<ClientSecurity> 
         Ok(ClientSecurity::with_verifier(
             key,
             Arc::new(move |server_key| unsafe {
+                let _guard = crate::registry::VerifyCallbackGuard::enter();
                 verify(user_data as *mut _, server_key.as_ptr(), server_key.len()) != 0
             }),
         ))

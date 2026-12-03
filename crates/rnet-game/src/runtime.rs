@@ -3,7 +3,7 @@
 use crate::admission::SendAdmission;
 use crate::clock_sync::ClockSyncTracker;
 use crate::clock_sync_runtime::ClockSyncMetrics;
-use crate::config::{GameClientConfig, GameHostClientConfig, GameRuntimeConfig};
+use crate::config::GameRuntimeConfig;
 use crate::diagnostics::GameDiagnostics;
 use crate::event::GameEvent;
 use crate::heartbeat::HeartbeatTracker;
@@ -16,15 +16,13 @@ use crate::resume_runtime::ResumeRuntimeState;
 use crate::scheduler::{GamePriority, ScheduledQueue};
 use rnet_core::{ErrorCode, Event, EventType, Handle, Result, RnetError, Transport};
 use rnet_protocol::control::SecurityMode;
-use rnet_transport::{
-    ClientConfig, ClientSecurity, HostClientConfig, NetworkRuntime, SecurityChange,
-};
+use rnet_transport::{ClientSecurity, NetworkRuntime, SecurityChange};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// Optional network metadata. Business message typing remains inside `payload`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -63,7 +61,8 @@ pub struct GameRuntime {
     pub(crate) heartbeat_trackers: Mutex<HashMap<Handle, HeartbeatTracker>>,
     pub(crate) clock_origin: Instant,
     pub(crate) clock_trackers: Mutex<HashMap<Handle, ClockSyncTracker>>,
-    pub(crate) clock_next_scan: Mutex<Instant>,
+    pub(crate) clock_due: Mutex<crate::timers::Deadlines>,
+    pub(crate) heartbeat_due: Mutex<crate::timers::Deadlines>,
     pub(crate) clock_metrics: ClockSyncMetrics,
     pub(crate) admission: SendAdmission,
     pub(crate) heartbeat_metrics: HeartbeatMetrics,
@@ -142,7 +141,8 @@ impl GameRuntime {
             heartbeat_trackers: Mutex::new(HashMap::new()),
             clock_origin,
             clock_trackers: Mutex::new(HashMap::new()),
-            clock_next_scan: Mutex::new(clock_origin),
+            clock_due: Mutex::new(Default::default()),
+            heartbeat_due: Mutex::new(Default::default()),
             clock_metrics: ClockSyncMetrics::default(),
             admission: SendAdmission::new(),
             heartbeat_metrics: HeartbeatMetrics::default(),
@@ -162,77 +162,6 @@ impl GameRuntime {
             poll_guard: Mutex::new(()),
             endpoint_registration: Mutex::new(()),
         })
-    }
-
-    pub(crate) fn connect_prepared(
-        &self,
-        config: GameClientConfig,
-        join_payload: Vec<u8>,
-        old_session: Option<Handle>,
-    ) -> Result<Handle> {
-        let _join_ticket = Zeroizing::new(config.join_ticket);
-        // Datagram clients normally do not care which local interface or ephemeral port is used.
-        // Select a wildcard of the matching address family so the public API can keep that detail
-        // optional without creating an IPv4/IPv6 mismatch.
-        let bind_addr = config.bind_addr.or_else(|| {
-            (config.transport != Transport::Tcp).then(|| {
-                SocketAddr::new(
-                    if config.remote_addr.is_ipv4() {
-                        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-                    } else {
-                        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-                    },
-                    0,
-                )
-            })
-        });
-        let mut transports = self
-            .endpoint_transports
-            .lock()
-            .expect("game endpoint table poisoned");
-        let endpoint = self.network.connect(ClientConfig {
-            transport: config.transport,
-            bind_addr,
-            remote_addr: config.remote_addr,
-            join_payload,
-        })?;
-        transports.insert(endpoint, config.transport);
-        if let Some(old_session) = old_session {
-            self.resume
-                .lock()
-                .expect("resume state poisoned")
-                .client_endpoints
-                .insert(endpoint, old_session);
-        }
-        Ok(endpoint)
-    }
-
-    pub(crate) fn connect_host_prepared(
-        &self,
-        config: GameHostClientConfig,
-        join_payload: Vec<u8>,
-        old_session: Option<Handle>,
-    ) -> Result<Handle> {
-        let _join_ticket = Zeroizing::new(config.join_ticket);
-        let mut transports = self
-            .endpoint_transports
-            .lock()
-            .expect("game endpoint table poisoned");
-        let endpoint = self.network.connect_host(HostClientConfig {
-            transport: config.transport,
-            host: config.host,
-            port: config.port,
-            join_payload,
-        })?;
-        transports.insert(endpoint, config.transport);
-        if let Some(old_session) = old_session {
-            self.resume
-                .lock()
-                .expect("resume state poisoned")
-                .client_endpoints
-                .insert(endpoint, old_session);
-        }
-        Ok(endpoint)
     }
 
     /// Returns the actual local address of `endpoint`, including an OS-assigned port.
@@ -345,9 +274,20 @@ impl GameRuntime {
     /// `session` is a local server-side handle; `enabled = false` requires explicit runtime
     /// plaintext permission or returns `NotSupported`. A client-side handle returns `InvalidState`.
     /// Success queues a request, not a completed transition: observe [`GameEvent::SecurityChanged`].
-    /// Full command queues return `WouldBlock`; stale handles return `InvalidHandle`.
+    /// Full command queues or a claimed resume candidate return `WouldBlock`; stale handles return `InvalidHandle`.
+    /// Only game-ready sessions accept this call; pending negotiation returns `HandshakeRequired`.
     /// A request for the already active mode may be a no-op, without a new change event.
     pub fn set_encryption(&self, session: Handle, enabled: bool) -> Result<()> {
+        self.ensure_game_ready(session)?;
+        // Serialize policy commands with claim reservation. An old session remains usable,
+        // but its policy is frozen while a replacement inherits that identity.
+        let resume = self.resume.lock().expect("resume state poisoned");
+        if resume.inflight_server.contains_key(&session) {
+            return Err(RnetError::new(
+                ErrorCode::WouldBlock,
+                "security policy is reserved by resume",
+            ));
+        }
         self.network.set_security_mode(
             session,
             if enabled {
@@ -406,12 +346,6 @@ impl GameRuntime {
                 converted?
             }
             EventType::SessionOpened => {
-                let server_session = self
-                    .range
-                    .lock()
-                    .expect("range state poisoned")
-                    .server_endpoints
-                    .contains_key(&event.endpoint);
                 let transports = self
                     .endpoint_transports
                     .lock()
@@ -432,17 +366,20 @@ impl GameRuntime {
                 // route. Transport-open is only the start of SELECT/ACK/READY, not takeover.
                 let (old_session, server_resume) = {
                     let mut state = self.resume.lock().expect("resume state poisoned");
-                    if let Some(claim) = state.pending_server.remove(&event.session) {
-                        state
-                            .inflight_server
-                            .insert(claim.old_session, event.session);
+                    if let Some(claim) = state.pending_server.get(&event.session) {
+                        if state.inflight_server.get(&claim.old_session) != Some(&event.session) {
+                            drop(state);
+                            let _ = self
+                                .network
+                                .close_session(event.session, ErrorCode::Cancelled);
+                            self.forget_ready_session(event.session);
+                            return Ok(None);
+                        }
                         (Some(claim.old_session), true)
                     } else {
                         (state.client_endpoints.remove(&event.endpoint), false)
                     }
                 };
-                self.track_session(event.session);
-                self.track_clock_session(event.session, !server_session);
                 self.track_quality_session(event.session, transport);
                 self.session_endpoints
                     .lock()
@@ -470,10 +407,15 @@ impl GameRuntime {
                 return converted;
             }
             EventType::Message => return self.convert_business_event(&event),
-            EventType::Writable => GameEvent::Writable {
-                endpoint: event.endpoint,
-                session: event.session,
-            },
+            EventType::Writable => {
+                if !self.admission.contains(event.session) {
+                    return Ok(None);
+                }
+                GameEvent::Writable {
+                    endpoint: event.endpoint,
+                    session: event.session,
+                }
+            }
             EventType::RuntimeStopped => GameEvent::RuntimeStopped,
             EventType::JoinFailed => {
                 self.resume
@@ -492,6 +434,11 @@ impl GameRuntime {
                 }
             }
             EventType::SecurityChanged => {
+                // Restoring a candidate's policy is part of setup, like its initial mode.
+                // The application can only observe changes to already-ready game sessions.
+                if !self.admission.contains(event.session) {
+                    return Ok(None);
+                }
                 let change = SecurityChange::from_event(&event)?;
                 GameEvent::SecurityChanged {
                     endpoint: event.endpoint,
@@ -509,3 +456,11 @@ impl GameRuntime {
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "resume_policy_tests.rs"]
+mod resume_policy_tests;
+
+#[cfg(test)]
+#[path = "resume_pending_policy_tests.rs"]
+mod resume_pending_policy_tests;

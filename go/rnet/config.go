@@ -9,7 +9,7 @@ type Config struct {
 	WorkerThreads uint32
 	// EventQueueCapacity positive transport event count limit; includes lifecycle events.
 	EventQueueCapacity uint32
-	// WriteQueueCapacity positive outbound command queue capacity in entries.
+	// WriteQueueCapacity positive application queue capacity; internal controls have a separate 64-slot lane.
 	WriteQueueCapacity uint32
 	// MaxBodyLen positive logical frame body limit in bytes; game envelopes consume this budget too.
 	MaxBodyLen uint32
@@ -17,9 +17,9 @@ type Config struct {
 	MaxDatagramSize uint32
 	// MaxEventBytes positive total queued event payload budget in bytes.
 	MaxEventBytes uint64
-	// MaxRuntimeQueuedBytes positive runtime-wide send byte budget including framing reservations.
+	// MaxRuntimeQueuedBytes application send-byte ceiling; controls have 64 KiB extra runtime headroom.
 	MaxRuntimeQueuedBytes uint64
-	// MaxSessionQueuedBytes positive per-session send budget, at most MaxRuntimeQueuedBytes.
+	// MaxSessionQueuedBytes application session-byte ceiling, at most MaxRuntimeQueuedBytes; controls have 4 KiB extra headroom.
 	MaxSessionQueuedBytes uint64
 	// MaxEndpoints positive runtime endpoint cap, including listeners and outbound client endpoints.
 	MaxEndpoints uint32
@@ -43,6 +43,10 @@ type Config struct {
 	DNSTimeout time.Duration
 	// TCPNoDelay enables TCP_NODELAY; true in DefaultConfig.
 	TCPNoDelay bool
+	// TCPWriteTimeout bounds an entire record write; partial progress does not extend it.
+	TCPWriteTimeout time.Duration
+	// TCPIdleTimeout bounds established inactivity; only complete records count as activity.
+	TCPIdleTimeout time.Duration
 	// TCPSendBufferBytes requested TCP kernel send buffer bytes; zero keeps OS defaults.
 	TCPSendBufferBytes uint64
 	// TCPRecvBufferBytes requested TCP kernel receive buffer bytes; zero keeps OS defaults.
@@ -63,12 +67,17 @@ type Config struct {
 	ClientSecurity *ClientSecurity
 }
 
-// ClientSecurity supplies runtime-wide client identity and an exact server key pin.
+// ClientSecurity supplies runtime-wide client identity and exactly one server trust policy.
 type ClientSecurity struct {
 	// LocalKey client identity copied at runtime creation; caller owns erasure of this and any other private-key copies.
 	LocalKey Keypair
 	// ExpectedServerPublicKey exactly 32 pinned server public-key bytes, copied at runtime creation.
 	ExpectedServerPublicKey []byte
+	// VerifyServer replaces the exact pin; supply only one trust policy. Receives a
+	// copied 32-byte authenticated handshake key. False or panic rejects the peer.
+	// May run concurrently on native I/O workers; return promptly and never block
+	// waiting for Poll, Stop or Close. Retained until successful runtime destruction.
+	VerifyServer func([32]byte) bool
 }
 
 // DefaultConfig returns production-oriented bounded defaults.
@@ -93,6 +102,8 @@ func DefaultConfig() Config {
 		ConnectTimeout:          5 * time.Second,
 		DNSTimeout:              5 * time.Second,
 		TCPNoDelay:              true,
+		TCPWriteTimeout:         5 * time.Second,
+		TCPIdleTimeout:          120 * time.Second,
 		DatagramIdleTimeout:     120 * time.Second,
 		RekeyAfter:              time.Hour,
 		RekeyAfterBytes:         1024 * 1024 * 1024,

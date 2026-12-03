@@ -112,6 +112,7 @@ let listener = runtime.listen(ServerConfig {
 })?;
 let port = runtime.endpoint_local_addr(listener)?.port();
 let client = runtime.connect_host(HostClientConfig {
+    bind_addr: None,
     transport: Transport::Tcp,
     host: "localhost".to_owned(), // numeric IPv4/IPv6 and DNS names are accepted
     port,

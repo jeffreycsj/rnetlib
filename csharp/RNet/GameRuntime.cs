@@ -16,21 +16,27 @@ public sealed unsafe partial class GameRuntime : IDisposable {
     /// installed.</summary>
     public long LoggerExceptions => logState == null ? 0 : Interlocked.Read(ref logState.Exceptions);
 
+    /// <summary>Cumulative custom verifier exceptions, counted separately from logger errors. Each rejects its peer.</summary>
+    public long VerifierExceptions => logState == null ? 0 : Interlocked.Read(ref logState.VerifierExceptions);
+
     /// <summary>Creates a runtime without listening or connecting.</summary>
     /// <param name="options">Creation-time settings; null uses defaults.</param>
     /// <param name="clientKey">Optional client identity copied during construction; null creates server-only
     /// usage.</param>
     /// <param name="expectedServerKey">Exactly 32 pinned server public-key bytes; must be supplied together with
-    /// clientKey.</param>
+    /// clientKey unless verifyServer is supplied.</param>
+    /// <param name="verifyServer">Alternative to the pin. Concurrent I/O-worker callback with copied public key bytes.
+    /// Return promptly; false or an exception rejects the peer. Never wait for Poll or call Stop/Close/Dispose.</param>
     /// <remarks>Keys are copied; caller owns its originals. Logger delegate/context is retained until native teardown.
     /// No network trust bypass is implied by plaintext permission.</remarks>
     /// <exception cref="ArgumentException">Identity and pin were not supplied together, or configuration arguments are
     /// invalid.</exception>
     /// <exception cref="RNetException">Native configuration, key length or resource creation failed.</exception>
-    public GameRuntime(GameOptions? options = null, Keypair? clientKey = null, byte[]? expectedServerKey = null) {
+    public GameRuntime(GameOptions? options = null, Keypair? clientKey = null, byte[]? expectedServerKey = null, Func<byte[], bool>? verifyServer = null) {
         if (IntPtr.Size != 8) throw new PlatformNotSupportedException("This SDK currently validates the 64-bit native ABI only.");
         Native.CheckAbi();
-        if ((clientKey == null) != (expectedServerKey == null)) throw new ArgumentException("Client identity and server pin must be supplied together.");
+        if (expectedServerKey != null && verifyServer != null) throw new ArgumentException("Supply either server pin or verifier, not both.");
+        if ((clientKey == null) != (expectedServerKey == null && verifyServer == null)) throw new ArgumentException("Client identity requires exactly one server trust policy.");
         options ??= new GameOptions();
         if (options.MinimumLogLevel > LogLevel.Error) throw new ArgumentOutOfRangeException(nameof(options));
         Native.GameConfig game = default;
@@ -39,6 +45,13 @@ public sealed unsafe partial class GameRuntime : IDisposable {
         Native.Check(Native.rnet_config_init(&network));
         Configure(options, ref game, ref network);
         game.Network = &network;
+        Native.QualityPolicy quality = options.QualityPolicy?.ToNative() ?? default;
+        if (options.QualityPolicy != null) game.Policy = &quality;
+        game.ResumeTicketTtlMs = options.ResumeTicketTtlMs;
+        game.MaxResumeTickets = options.MaxResumeTickets;
+        // Allocate SafeHandle and its synchronization state before creating a native
+        // runtime. Allocation failure must never strand a logger with a freed GCHandle.
+        owner = new RuntimeOwner();
         byte[] privateKey = clientKey?.ExportPrivateKey() ?? Array.Empty<byte>();
         nint context = 0;
         try {
@@ -47,16 +60,22 @@ public sealed unsafe partial class GameRuntime : IDisposable {
                     PrivateKey = new Native.Slice(key, privateKey.Length),
                     ExpectedKey = new Native.Slice(expected, expectedServerKey?.Length ?? 0) };
                 ulong runtime;
-                if (options.Logger != null) {
-                    logState = new LogState(options.Logger);
+                if (options.Logger != null || verifyServer != null) {
+                    logState = new LogState(options.Logger, verifyServer);
                     context = GCHandle.ToIntPtr(GCHandle.Alloc(logState));
+                }
+                if (verifyServer != null) {
+                    security.Verify = Marshal.GetFunctionPointerForDelegate(VerifyBridge.Function);
+                    security.UserData = context;
+                }
+                if (options.Logger != null) {
                     var logger = new Native.Logger { Size = (uint)sizeof(Native.Logger), Abi = Native.AbiVersion,
                         Callback = Marshal.GetFunctionPointerForDelegate(LogBridge.Function),
                         UserData = context, MinLevel = (uint)options.MinimumLogLevel };
                     game.Logger = &logger;
                     Native.Check(Native.rnet_game_runtime_create(&game, clientKey == null ? null : &security, out runtime));
                 } else Native.Check(Native.rnet_game_runtime_create(&game, clientKey == null ? null : &security, out runtime));
-                owner = new RuntimeOwner(runtime, context);
+                owner.Adopt(runtime, context);
                 context = 0; // only native destroy may now release callback user data
             }
         } finally {
@@ -78,7 +97,11 @@ public sealed unsafe partial class GameRuntime : IDisposable {
         n.MaxRuntimeBytes = o.MaxQueuedBytes ?? n.MaxRuntimeBytes; n.MaxSessionBytes = o.MaxSessionQueuedBytes ?? n.MaxSessionBytes;
         n.MaxEndpoints = o.MaxEndpoints ?? n.MaxEndpoints; n.MaxPendingHandshakes = o.MaxPendingHandshakes ?? n.MaxPendingHandshakes;
         n.MaxSessions = o.MaxSessionsPerEndpoint ?? n.MaxSessions; n.MaxSessionsPerIp = o.MaxSessionsPerIp ?? n.MaxSessionsPerIp;
+        n.HandshakeRate = o.HandshakeRatePerIp ?? n.HandshakeRate;
+        n.HandshakeBurst = o.HandshakeBurstPerIp ?? n.HandshakeBurst;
+        n.Ipv6Prefix = o.Ipv6AdmissionPrefixBits ?? n.Ipv6Prefix;
         n.ConnectTimeoutMs = o.ConnectTimeoutMs ?? n.ConnectTimeoutMs; n.HandshakeTimeoutMs = o.HandshakeTimeoutMs ?? n.HandshakeTimeoutMs;
+        n.TcpWriteTimeoutMs = o.TcpWriteTimeoutMs ?? n.TcpWriteTimeoutMs; n.TcpIdleTimeoutMs = o.TcpIdleTimeoutMs ?? n.TcpIdleTimeoutMs;
         n.DnsTimeoutMs = o.DnsTimeoutMs ?? n.DnsTimeoutMs; n.IdleTimeoutMs = o.DatagramIdleTimeoutMs ?? n.IdleTimeoutMs;
         n.RekeyAfterMs = o.RekeyAfterMs ?? n.RekeyAfterMs; n.RekeyAfterBytes = o.RekeyAfterBytes ?? n.RekeyAfterBytes;
         n.TcpNoDelay = o.TcpNoDelay ? 1u : 0u; n.TcpSendBuffer = o.TcpSendBufferBytes; n.TcpReceiveBuffer = o.TcpReceiveBufferBytes;
@@ -149,6 +172,6 @@ public sealed unsafe partial class GameRuntime : IDisposable {
     /// <exception cref="InvalidOperationException">Called from a native logger callback, or a checked Close is in progress.</exception>
     public void Dispose() { RejectCallbackShutdown(); owner.DisposeRuntime(); }
     private static void RejectCallbackShutdown() {
-        if (LogBridge.InCallback) throw new InvalidOperationException("Stop/Close/Dispose cannot run in a native logger callback.");
+        if (LogBridge.InCallback || VerifyBridge.InCallback) throw new InvalidOperationException("Stop/Close/Dispose cannot run in a native logger or verifier callback.");
     }
 }

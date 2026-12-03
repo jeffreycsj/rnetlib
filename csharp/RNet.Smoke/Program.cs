@@ -14,6 +14,8 @@ static void Pump(GameRuntime server, GameRuntime client, Func<bool> done,
     Require(done(), "event deadline exceeded");
 }
 
+OptionsTests.Run();
+VerifierTests.Run();
 foreach (var transport in new[] { Transport.Tcp, Transport.Udp, Transport.Kcp }) {
     using var serverKey = Keypair.Generate();
     using var clientKey = Keypair.Generate();

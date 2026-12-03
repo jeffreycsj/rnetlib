@@ -280,6 +280,9 @@ impl std::fmt::Debug for GameClientConfig {
 /// Domain-name client join; resolution and cross-address-family retries use the transport layer.
 #[derive(Clone)]
 pub struct GameHostClientConfig {
+    /// Optional local numeric address; port zero requests an ephemeral port. Resolution
+    /// only tries matching IP families; an explicit bind is never silently replaced.
+    pub bind_addr: Option<SocketAddr>,
     /// Must match the remote listener; independent of how its address is resolved.
     pub transport: Transport,
     /// DNS hostname or numeric IP literal, without URL scheme, path or embedded port.
@@ -304,6 +307,7 @@ impl GameHostClientConfig {
         protocol: GameProtocol,
     ) -> Self {
         Self {
+            bind_addr: None,
             transport: profile.transport(),
             host,
             port,
@@ -317,6 +321,7 @@ impl std::fmt::Debug for GameHostClientConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("GameHostClientConfig")
+            .field("bind_addr", &self.bind_addr)
             .field("transport", &self.transport)
             .field("host", &self.host)
             .field("port", &self.port)

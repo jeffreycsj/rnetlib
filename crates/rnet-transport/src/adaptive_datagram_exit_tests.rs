@@ -101,7 +101,7 @@ fn receive_failure_reclaims_only_its_endpoint_even_when_events_are_full() {
                 let other = runtime
                     .insert_endpoint("127.0.0.1:1".parse().unwrap(), kind)
                     .unwrap();
-                let (sender, receiver) = mpsc::channel(8);
+                let (sender, receiver) = crate::outbound_queue::channel(8);
                 let (cleanup, cleanup_rx) = mpsc::unbounded_channel();
                 let peer = "127.0.0.1:2".parse().unwrap();
                 let target = || match kind {

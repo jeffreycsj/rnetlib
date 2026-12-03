@@ -70,13 +70,13 @@
       },
       {
         "alert": "RNetHeartbeatHistoricalTail",
-        "expr": "(rnet_game_heartbeat_rtt_us{job=\"rnet-game\",quantile=\"0.99\"} > 100000) and ignoring(quantile) (increase(rnet_game_heartbeat_rtt_samples_total{job=\"rnet-game\"}[5m]) >= 20)", "for": "2m",
+        "expr": "(rnet_game_heartbeat_rtt_seconds{job=\"rnet-game\",quantile=\"0.99\"} > 0.1) and ignoring(quantile) (increase(rnet_game_heartbeat_rtt_samples_total{job=\"rnet-game\"}[5m]) >= 20)", "for": "2m",
         "labels": {"severity": "warning"},
         "annotations": {"summary": "Lifetime heartbeat P99 is high with recent samples; not a window SLO"}
       },
       {
         "alert": "RNetQueueHistoricalTail",
-        "expr": "(rnet_latency_us{job=\"rnet-game\",kind=~\"4|5|7\",quantile=\"0.99\"} > 50000) and ignoring(quantile) (increase(rnet_latency_samples_total{job=\"rnet-game\"}[5m]) >= 20)", "for": "2m",
+        "expr": "(rnet_latency_seconds{job=\"rnet-game\",kind=~\"4|5|7\",quantile=\"0.99\"} > 0.05) and ignoring(quantile) (increase(rnet_latency_samples_total{job=\"rnet-game\"}[5m]) >= 20)", "for": "2m",
         "labels": {"severity": "warning"},
         "annotations": {"summary": "Lifetime queue or KCP tick P99 is high with recent samples"}
       }

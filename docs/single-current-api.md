@@ -21,13 +21,13 @@
 
 ## 接入要求
 
-当前 `RNET_ABI_VERSION` 判别值为 4，只有一套实现，值 1、2、3 均不被接受。端点配置统一为 min/max 后，即使平台填充导致尺寸不变，也不能与旧 SDK 混用。C 程序必须先检查 `rnet_abi_version() == RNET_ABI_VERSION`，再调用任何初始化/输出函数；C++11、Go、C# 的创建/密钥入口自动检查。ABI 判别不能替代调用方的指针有效性义务。
+当前 `RNET_ABI_VERSION` 判别值为 5，只有一套实现，值 1、2、3、4 均不被接受。本轮新增 TCP 超时、游戏恢复/质量与客户端绑定配置改变布局，因此更新判别值，防止旧 SDK 调用较大结构的初始化函数。端点配置统一为 min/max 后，即使平台填充导致尺寸不变，也不能与旧 SDK 混用。C 程序必须先检查 `rnet_abi_version() == RNET_ABI_VERSION`，再调用任何初始化/输出函数；C++11、Go、C# 的创建/密钥入口自动检查。ABI 判别不能替代调用方的指针有效性义务。
 
 配置的 `struct_size` 必须与当前头文件精确一致。FFI 先读取公共头，再读取通过校验的完整布局；短旧配置不会被提前当成大结构体复制。空 logger 表示禁用日志；非空 logger 必须有有效回调。logger 结构体只在创建时借用，回调及 user_data 必须有效且线程安全，直到 destroy 返回。不要在日志回调里 stop/destroy。
 
 头文件、native 库、C++/Go/C# SDK 必须一起重新编译部署。不要复用旧发布目录里的二进制；本阶段不生成最终发布包。示例见 [getting-started.md](getting-started.md)、[game-networking.md](game-networking.md) 和 [C# 指南](csharp.md)。
 
-帧字段清理没有再次改变 C ABI 布局，ABI 仍为 4，但两端 native 库仍必须同时升级。ABI 只校验本地布局，不证明远端 wire 兼容；旧帧可能在握手成功后的首个业务包处被拒绝，而不是在握手前拒绝。
+此前帧字段清理未改变当时 ABI 4 的布局；本轮配置扩展后的现行 ABI 已为 5，两端 native 库仍必须同时升级。ABI 只校验本地布局，不证明远端 wire 兼容；旧帧可能在握手成功后的首个业务包处被拒绝，而不是在握手前拒绝。
 
 ## 尚未完成
 

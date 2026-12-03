@@ -1,0 +1,117 @@
+name: registry-packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New immutable package version, with existing Release vVERSION
+        required: true
+        type: string
+      sdk_commit:
+        description: Full clean SDK source commit
+        required: true
+        type: string
+      sdk_sha256:
+        description: Independently verified Release SDK archive SHA256
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: rnet-registry-publication
+  cancel-in-progress: false
+
+env:
+  GOMAXPROCS: "2"
+  GOMEMLIMIT: 8GiB
+  CARGO_BUILD_JOBS: "1"
+  VERSION: ${{ inputs.version }}
+  SDK_COMMIT: ${{ inputs.sdk_commit }}
+  SDK_SHA256: ${{ inputs.sdk_sha256 }}
+
+jobs:
+  prepare:
+    # Administrators must first configure reviewers/no-self-approval on rnet-packages.
+    # Qualification runner provides the pinned toolchain/ORAS; ordinary CI never publishes.
+    if: github.repository == 'jeffreycsj/rnetlib' && vars.RNET_REGISTRY_PACKAGES_ENABLED == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, Linux, X64, rnet-qualification]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      binding: ${{ steps.plan.outputs.binding }}
+      receipt: ${{ steps.plan.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Download the existing Release SDK and prepare fresh registry wrappers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -c 'import os,sys;sys.path.insert(0,"scripts");from registry_workflow import command;command("build",os.environ)'
+          git fetch --no-tags --depth=1 origin "$SDK_COMMIT"
+          gh release download "v$VERSION" --pattern linux-x86_64.tar.gz --dir target/registry-sdk
+          python3 -B scripts/registry_workflow.py build
+      - name: Consume candidate packages and produce a read-only publication plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B scripts/registry_workflow.py plan
+          python3 - <<'PYCODE'
+          import json,os
+          from pathlib import Path
+          from hashlib import sha256
+          plan=json.loads(Path('target/registry-plan/publication.json').read_text())
+          receipt=sha256(Path('target/registry-candidate/packages.json').read_bytes()).hexdigest()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              f.write('binding='+plan['binding']+'\nreceipt='+receipt+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('Review package publication plan before approving rnet-packages:\n```json\n'+json.dumps(plan,indent=2)+'\n```\n')
+          PYCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registry-candidate-${{ github.run_id }}
+          path: target/registry-candidate
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registry-plan-${{ github.run_id }}
+          path: target/registry-plan
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: prepare
+    if: needs.prepare.result == 'success'
+    runs-on: [self-hosted, Linux, X64, rnet-qualification]
+    timeout-minutes: 45
+    environment: rnet-packages
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Publish exactly the reviewed bytes and archive distribution evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_BINDING: ${{ needs.prepare.outputs.binding }}
+          RECEIPT_SHA: ${{ needs.prepare.outputs.receipt }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "registry-candidate-$GITHUB_RUN_ID" --dir target/registry-candidate
+          python3 -B scripts/registry_workflow.py publish
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: registry-publication-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/registry-publication
+          if-no-files-found: warn
+          retention-days: 30

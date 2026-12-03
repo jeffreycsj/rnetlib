@@ -24,6 +24,7 @@ type GameRuntime struct {
 	handle     C.rnet_runtime_t
 	stopped    bool
 	closing    bool
+	verifier   cgo.Handle
 	logger     cgo.Handle
 	loggerSink *gameLoggerSink
 }
@@ -44,8 +45,19 @@ func NewGameRuntime(security *ClientSecurity, configs ...GameConfig) (*GameRunti
 	if err := statusError(C.rnet_game_config_init(&native)); err != nil {
 		return nil, err
 	}
+	var quality C.rnet_game_quality_policy_t
+	var qualityPtr *C.rnet_game_quality_policy_t
 	if len(configs) == 1 {
 		config := configs[0]
+		if config.ResumeTicketTTL < 0 || (config.ResumeTicketTTL > 0 && config.ResumeTicketTTL < time.Millisecond) {
+			return nil, fmt.Errorf("rnet: invalid resume ticket TTL")
+		}
+		native.resume_ticket_ttl_ms = C.uint64_t(config.ResumeTicketTTL.Milliseconds())
+		native.max_resume_tickets = C.uint64_t(config.MaxResumeTickets)
+		if config.QualityPolicy != nil {
+			quality = config.QualityPolicy.native()
+			qualityPtr = &quality
+		}
 		if config.HeartbeatInterval < 0 || config.HeartbeatTimeout < 0 ||
 			config.HeartbeatInterval.Milliseconds() > math.MaxUint32 ||
 			config.HeartbeatTimeout.Milliseconds() > math.MaxUint32 {
@@ -65,7 +77,6 @@ func NewGameRuntime(security *ClientSecurity, configs ...GameConfig) (*GameRunti
 		native.scheduled_max_queued_messages = C.uint64_t(config.ScheduledQueue.MaxQueuedMessages)
 		native.scheduled_flush_batch = C.uint64_t(config.ScheduledQueue.FlushBatch)
 	}
-	var privateKey, serverKey *C.uint8_t
 	var network C.rnet_config_t
 	var networkPtr *C.rnet_config_t
 	if len(configs) == 1 && configs[0].Network != nil {
@@ -76,12 +87,9 @@ func NewGameRuntime(security *ClientSecurity, configs ...GameConfig) (*GameRunti
 		network = configured
 		networkPtr = &network
 	}
-	if security != nil {
-		if len(security.ExpectedServerPublicKey) != 32 {
-			return nil, fmt.Errorf("rnet: expected server public key must contain 32 bytes")
-		}
-		privateKey = (*C.uint8_t)(unsafe.Pointer(&security.LocalKey.Private[0]))
-		serverKey = bytePointer(security.ExpectedServerPublicKey)
+	privateKey, serverKey, verifier, err := clientTrust(security)
+	if err != nil {
+		return nil, err
 	}
 	var handle C.rnet_runtime_t
 	var loggerHandle cgo.Handle
@@ -94,16 +102,19 @@ func NewGameRuntime(security *ClientSecurity, configs ...GameConfig) (*GameRunti
 	if len(configs) == 1 {
 		minLogLevel = configs[0].MinLogLevel
 	}
-	status := C.rnet_go_game_runtime_create(&native, networkPtr, privateKey, serverKey,
-		C.uintptr_t(loggerHandle), C.uint32_t(minLogLevel), &handle)
+	status := C.rnet_go_game_runtime_create(&native, networkPtr, qualityPtr, privateKey, serverKey,
+		C.uintptr_t(verifier), C.uintptr_t(loggerHandle), C.uint32_t(minLogLevel), &handle)
 	runtime.KeepAlive(security)
 	if err := statusError(status); err != nil {
+		if verifier != 0 {
+			verifier.Delete()
+		}
 		if loggerHandle != 0 {
 			loggerHandle.Delete()
 		}
 		return nil, err
 	}
-	return &GameRuntime{handle: handle, logger: loggerHandle, loggerSink: loggerSink}, nil
+	return &GameRuntime{handle: handle, verifier: verifier, logger: loggerHandle, loggerSink: loggerSink}, nil
 }
 
 func (r *GameRuntime) handleValue() (C.rnet_runtime_t, error) {
@@ -419,7 +430,8 @@ func (r *GameRuntime) PrometheusSnapshot() (string, error) {
 // clamped to [0, MaxUint32], not a hard call deadline. Erase copied credentials promptly.
 // Staged count/byte limits pause transport draining, not timers. Use positive capacity
 // regularly; zero-only polling can block queued ACKs and cause heartbeat timeouts.
-// On export failure, consumed events are not replayed; exported native buffers are released.
+// On export, copy or release failure, returns nil events plus the error. Consumed
+// events are not replayed; all exported native tokens still receive a release attempt.
 func (r *GameRuntime) Poll(capacity int, timeout time.Duration) (result []GameEvent, err error) {
 	defer lockNativeThread()()
 	handle, err := r.handleValue()
@@ -456,6 +468,9 @@ func (r *GameRuntime) Poll(capacity int, timeout time.Duration) (result []GameEv
 					}
 				}
 			}
+		}
+		if err != nil {
+			result = nil
 		}
 	}()
 	if err != nil {
@@ -551,6 +566,10 @@ func (r *GameRuntime) Close() error {
 	if err != nil {
 		r.handle = handle
 		return err
+	}
+	if r.verifier != 0 {
+		r.verifier.Delete()
+		r.verifier = 0
 	}
 	if r.logger != 0 {
 		r.logger.Delete()

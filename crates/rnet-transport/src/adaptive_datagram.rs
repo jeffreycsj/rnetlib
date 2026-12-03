@@ -4,7 +4,6 @@
 //! complete. Durable peer/KCP state and application sessions are therefore allocated only after
 //! preflight, and a slow peer's deferred queue is bounded by the endpoint write capacity.
 
-use crate::adaptive_codec::{data_record, protected_record};
 use crate::adaptive_datagram_maintenance::{cleanup_peer, drive_server};
 use crate::adaptive_datagram_process::process;
 use crate::adaptive_datagram_send::flush_deferred;
@@ -16,14 +15,14 @@ use crate::auto_rekey::AutoRekey;
 use crate::config::{ClientSecurity, EndpointSecurity};
 use crate::cookie::{CookieGuard, COOKIE_LEN};
 use crate::endpoint_failure::fail_endpoint;
-use crate::kcp_preflight::{encode_hello, random_conv};
+use crate::kcp_preflight::random_conv;
 use crate::session_close::remove_session_with_error;
 use crate::state::{
     push_endpoint_error, retarget_datagram_endpoint, retarget_datagram_session, session_active,
-    DatagramCleanup, Outbound, OutboundKind, Shared,
+    DatagramCleanup, Outbound, Shared,
 };
 use rnet_core::{ErrorCode, Handle, Result, RnetError, Transport};
-use rnet_protocol::control::{decode_record, ProtectedKind, Record, RecordKind, SecurityMode};
+use rnet_protocol::control::{decode_record, Record, RecordKind};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -41,8 +40,8 @@ pub(crate) async fn run_adaptive_datagram(
     shared: Arc<Shared>,
     endpoint: Handle,
     socket: Arc<UdpSocket>,
-    sender: mpsc::Sender<(SocketAddr, Outbound)>,
-    mut receiver: mpsc::Receiver<(SocketAddr, Outbound)>,
+    sender: crate::outbound_queue::Sender<(SocketAddr, Outbound)>,
+    mut receiver: crate::outbound_queue::Receiver<(SocketAddr, Outbound)>,
     cleanup_sender: mpsc::UnboundedSender<DatagramCleanup>,
     mut cleanup_receiver: mpsc::UnboundedReceiver<DatagramCleanup>,
     remote: Option<SocketAddr>,
@@ -102,6 +101,19 @@ pub(crate) async fn run_adaptive_datagram(
     let mut buffer = vec![0; shared.config.max_datagram_size + 1];
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     loop {
+        // Outbound datagram endpoints own exactly one route. Retiring that route must also
+        // retire the socket/task and endpoint quota; shared listeners never take this branch.
+        if remote.is_some()
+            && initial_session.is_some_and(|session| !session_active(&shared, session))
+        {
+            shared
+                .endpoints
+                .lock()
+                .expect("endpoint table poisoned")
+                .remove(endpoint);
+            break;
+        }
+        let kcp_deadline = wire.next_kcp_deadline();
         tokio::select! {
             inbound = socket.recv_from(&mut buffer) => {
                 let (length, peer) = match inbound {
@@ -176,6 +188,7 @@ pub(crate) async fn run_adaptive_datagram(
                     let processed = process(&shared, endpoint, &socket, &mut wire, &sender, &security, client_security.as_ref(),
                         &cleanup_sender, transport_kind, &cookie, &mut peers, peer, record).await;
                     let success = processed.is_ok();
+                    let advances_control = processed.as_ref().is_ok_and(|progress| *progress);
                     if success
                         && matches!(
                             peers.get(&peer),
@@ -216,104 +229,54 @@ pub(crate) async fn run_adaptive_datagram(
                             automatic_rekeys.remove(&peer);
                         }
                     }
-                    wire.end_input(success);
+                    wire.end_input(advances_control);
                 }
             }
-            outbound = receiver.recv(), if deferred_count < shared.config.write_queue_capacity => {
+            outbound = receiver.recv_with_limits(deferred_count < shared.config.write_queue_capacity, true),
+                if deferred_count < shared.config.write_queue_capacity.saturating_add(crate::outbound_queue::CONTROL_SLOTS) => {
                 let Some((peer, outbound)) = outbound else { break };
-                let Some(mut state) = peers.remove(&peer) else { continue };
-                if let Peer::Established {
-                    session,
-                    transport,
-                    controller,
-                    commands: _,
-                    last_activity,
-                    ..
-                } = &mut state {
-                    if session_active(&shared, *session) && !controller.is_transitioning() {
-                        let Some(outbound) = outbound.resolve_latest() else {
-                            peers.insert(peer, state);
-                            continue;
-                        };
-                        let record = match outbound.kind {
-                            OutboundKind::Data => data_record(
-                                transport, controller, &outbound.bytes, shared.config.max_body_len,
-                            ),
-                            OutboundKind::GameControl => protected_record(
-                                transport, controller.epoch(), ProtectedKind::GameControl,
-                                &outbound.bytes, shared.config.max_body_len,
-                            ),
-                        };
-                        let record = match record {
-                            Ok(record) => record,
-                            Err(error) => {
-                                shared.metrics.protocol_errors.fetch_add(1, Ordering::Relaxed);
-                                remove_session_with_error(
-                                    &shared,
-                                    *session,
-                                    "datagram_encode",
-                                    error,
-                                );
-                                continue;
-                            }
-                        };
-                        match wire
-                            .send(&socket, peer, &record, shared.config.max_datagram_size)
-                            .await
-                        {
-                            Ok(()) => {
-                                shared.latencies.record(
-                                    crate::metrics::LatencyKind::SendQueue,
-                                    outbound.queued_at.elapsed(),
-                                );
-                            }
-                            Err(error) if error.code() == ErrorCode::WouldBlock => {
-                                deferred.entry(peer).or_default().push_back(outbound);
-                                deferred_count += 1;
-                                peers.insert(peer, state);
-                                continue;
-                            }
-                            Err(error) => {
-                                remove_session_with_error(
-                                    &shared,
-                                    *session,
-                                    "datagram_write",
-                                    error,
-                                );
-                                continue;
-                            }
-                        }
-                        shared.metrics.bytes_sent.fetch_add(
-                            outbound.bytes.len() as u64,
-                            Ordering::Relaxed,
-                        );
-                        if controller.mode() == SecurityMode::Encrypted || outbound.kind == OutboundKind::GameControl {
-                            if let Some(rekey) = automatic_rekeys.get_mut(&peer) {
-                                rekey.record_encrypted_bytes(outbound.bytes.len());
-                            }
-                        }
-                        *last_activity = Instant::now();
-                    } else if session_active(&shared, *session) {
-                        deferred.entry(peer).or_default().push_back(outbound);
-                        deferred_count += 1;
-                    }
-                }
-                peers.insert(peer, state);
+                if !peers.get(&peer).is_some_and(Peer::is_established) { continue; }
+                // Business FIFO is preserved; protected controls use a bounded priority share.
+                // A blocked business lane cannot prevent control pickup for healthy peers.
+                deferred.entry(peer).or_default().push_back(outbound);
+                deferred_count += 1;
+                flush_deferred(
+                    &shared, &socket, &mut wire, &mut peers, &mut deferred,
+                    &mut deferred_count, &mut deferred_peers, &mut automatic_rekeys,
+                ).await;
             }
             cleanup = cleanup_receiver.recv() => {
                 let Some(cleanup) = cleanup else { break };
-                cleanup_peer(
+                if cleanup_peer(
                     &mut peers,
                     &mut deferred,
                     &mut deferred_count,
                     &mut wire,
                     cleanup.peer,
                     cleanup.session,
-                );
-                admission_permits.remove(&cleanup.peer);
-                automatic_rekeys.remove(&cleanup.peer);
+                ) {
+                    admission_permits.remove(&cleanup.peer);
+                    automatic_rekeys.remove(&cleanup.peer);
+                }
             }
-            scheduled = tick.tick() => {
+            _ = crate::state::wait_for_deadline(kcp_deadline), if kcp_deadline.is_some() => {
+                for (peer, reason) in wire.flush(&socket, &shared).await {
+                    if let Some(state) = peers.remove(&peer) {
+                        if let Some(session) = state.session() {
+                            remove_session_with_error(&shared, session, "kcp_terminal",
+                                RnetError::new(reason, "KCP retransmission limit or engine failure"));
+                        }
+                    }
+                    if let Some(queued) = deferred.remove(&peer) {
+                        deferred_count = deferred_count.saturating_sub(queued.len());
+                    }
+                    admission_permits.remove(&peer);
+                    automatic_rekeys.remove(&peer);
+                }
+                // Returning to select keeps reads, cleanup, and new sends live under backlog.
+                tokio::task::yield_now().await;
+            }
+            _ = tick.tick() => {
                 let now = Instant::now();
                 if let Some(current) = remote {
                     let final_timeout = remote_candidates.is_empty() && peers.get(&current)
@@ -425,12 +388,6 @@ pub(crate) async fn run_adaptive_datagram(
                         false
                     }
                 });
-                if transport_kind == Transport::Kcp {
-                    shared.latencies.record(
-                        crate::metrics::LatencyKind::KcpUpdateDelay,
-                        tokio::time::Instant::now().saturating_duration_since(scheduled),
-                    );
-                }
                 drive_server(
                     &shared,
                     endpoint,
@@ -449,7 +406,6 @@ pub(crate) async fn run_adaptive_datagram(
                     &shared, &socket, &mut wire, &mut peers, &mut deferred,
                     &mut deferred_count, &mut deferred_peers, &mut automatic_rekeys,
                 ).await;
-                wire.flush(&socket, &shared).await;
                 for peer in wire.retry(&socket).await {
                     let Some(state) = peers.remove(&peer) else { continue };
                     if let Some(queued) = deferred.remove(&peer) {
@@ -498,9 +454,8 @@ async fn send_client_hello(
     peer: SocketAddr,
 ) -> Result<()> {
     if transport == Transport::Kcp {
-        socket
-            .send_to(&encode_hello(random_conv()?, &[]), peer)
-            .await?;
+        let hello = wire.prepare_kcp_preflight(peer, random_conv()?)?;
+        socket.send_to(&hello, peer).await?;
         Ok(())
     } else {
         wire.send_reliable(

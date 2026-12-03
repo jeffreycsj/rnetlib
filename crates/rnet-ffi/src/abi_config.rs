@@ -16,7 +16,7 @@ pub struct RnetConfig {
     pub worker_threads: u32,
     /// Positive transport event count limit; includes lifecycle events.
     pub event_queue_capacity: u32,
-    /// Positive outbound command queue capacity in entries.
+    /// Positive application queue capacity; internal controls have a separate 64-slot lane.
     pub write_queue_capacity: u32,
     /// Positive logical frame body limit in bytes; game envelopes consume this budget too.
     pub max_body_len: u32,
@@ -24,9 +24,9 @@ pub struct RnetConfig {
     pub max_datagram_size: u32,
     /// Positive total queued event payload budget in bytes.
     pub max_event_bytes: u64,
-    /// Positive runtime-wide send byte budget including framing reservations.
+    /// Application send-byte ceiling including framing; controls have 64 KiB extra runtime headroom.
     pub max_runtime_queued_bytes: u64,
-    /// Positive per-session send budget, at most max_runtime_queued_bytes.
+    /// Application session-byte ceiling, at most max_runtime_queued_bytes; controls have 4 KiB extra headroom.
     pub max_session_queued_bytes: u64,
     /// Positive active/pending session cap per listener/endpoint.
     pub max_sessions_per_endpoint: u32,
@@ -64,6 +64,10 @@ pub struct RnetConfig {
     pub max_endpoints: u32,
     /// Positive runtime-wide pending-handshake admission cap.
     pub max_pending_handshakes: u32,
+    /// Positive complete TCP record write deadline in milliseconds; partial progress does not extend it.
+    pub tcp_write_timeout_ms: u64,
+    /// Positive established TCP complete-record inactivity limit in milliseconds.
+    pub tcp_idle_timeout_ms: u64,
 }
 
 impl Default for RnetConfig {
@@ -101,6 +105,8 @@ impl Default for RnetConfig {
             tcp_recv_buffer_bytes: defaults.tcp_recv_buffer_bytes.unwrap_or(0) as u64,
             max_endpoints: defaults.max_endpoints as u32,
             max_pending_handshakes: defaults.max_pending_handshakes as u32,
+            tcp_write_timeout_ms: defaults.tcp_write_timeout.as_millis() as u64,
+            tcp_idle_timeout_ms: defaults.tcp_idle_timeout.as_millis() as u64,
         }
     }
 }

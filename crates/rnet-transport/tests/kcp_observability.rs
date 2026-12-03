@@ -34,6 +34,7 @@ fn kcp_send_queue_latency_counts_each_accepted_message_once() {
         .expect("listener");
     let client = runtime
         .connect_host(HostClientConfig {
+            bind_addr: None,
             transport: Transport::Kcp,
             host: "127.0.0.1".to_owned(),
             port: runtime.endpoint_local_addr(listener).unwrap().port(),

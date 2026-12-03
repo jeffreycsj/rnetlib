@@ -5,10 +5,13 @@
 
 #![deny(missing_docs)]
 
+mod prometheus;
+pub use prometheus::{metric_header, metric_latencies, metric_scalar};
+
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -284,7 +287,12 @@ impl BoundedLogger {
             return false;
         };
         match sender.try_send(record) {
-            Ok(()) => true,
+            Ok(()) => {
+                if let Some(dispatch) = &self.dispatch {
+                    dispatch.thread().unpark();
+                }
+                true
+            }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 false
@@ -321,6 +329,7 @@ impl BoundedLogger {
         self.normal.take();
         self.errors.take();
         if let Some(dispatch) = self.dispatch.take() {
+            dispatch.thread().unpark();
             let _ = dispatch.join();
         }
     }
@@ -342,24 +351,22 @@ fn dispatch_logs(
     let mut normal_open = true;
     let mut error_open = true;
     while normal_open || error_open {
-        match errors.try_recv() {
-            Ok(record) => deliver(&sink, record, &sink_panics, &callback_latency),
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => error_open = false,
+        let mut delivered = false;
+        // One from each queue keeps reserved errors prompt without starving normal
+        // logs. Parking uses a sticky wake token, so enqueue between the empty
+        // checks and park cannot lose a notification.
+        for (queue, open) in [(&errors, &mut error_open), (&normal, &mut normal_open)] {
+            match queue.try_recv() {
+                Ok(record) => {
+                    delivered = true;
+                    deliver(&sink, record, &sink_panics, &callback_latency);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => *open = false,
+            }
         }
-
-        if normal_open {
-            match normal.recv_timeout(Duration::from_millis(5)) {
-                Ok(record) => deliver(&sink, record, &sink_panics, &callback_latency),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => normal_open = false,
-            }
-        } else if error_open {
-            match errors.recv_timeout(Duration::from_millis(5)) {
-                Ok(record) => deliver(&sink, record, &sink_panics, &callback_latency),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => error_open = false,
-            }
+        if !delivered && (normal_open || error_open) {
+            thread::park();
         }
     }
 }

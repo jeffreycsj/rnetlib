@@ -2,7 +2,7 @@
 
 ## Noise and cryptography
 
-- `rnet-snow = 0.1.0` (dependency alias `snow`), MIT/Apache-2.0, is a manifest-only local copy of Snow 0.10.0 and implements Noise revision 34. [Provenance and exact patch](../vendor/rnet-snow/UPSTREAM.md) retain the upstream identity. The upstream Snow version is newer than the 0.9.5 stateful transport nonce-desynchronization security fix and the 0.9.6 PSK validation fix.
+- `rnet-snow = 0.1.0` (dependency alias `snow`), MIT/Apache-2.0, is a pinned local copy of Snow 0.10.2 with dependency updates and an all-zero X25519 shared-secret rejection and implements Noise revision 34. [Provenance and exact patch](../vendor/rnet-snow/UPSTREAM.md) retain the upstream identity. The upstream Snow version is newer than the 0.9.5 stateful transport nonce-desynchronization security fix and the 0.9.6 PSK validation fix.
 - `ring = 0.17.14`, ISC-style license, is used for HMAC cookie generation and OS randomness.
 - `zeroize = 1.9.0`, MIT/Apache-2.0, clears Rust-owned static private-key buffers on drop.
 - The selected handshake is `Noise_XX_25519_ChaChaPoly_BLAKE2s`. Server identity is meaningful only because the client pins the expected server public key; XX without out-of-band verification would not prevent an active attacker.
@@ -33,7 +33,7 @@
 
 ## Toolchain
 
-- The workspace declares Rust 1.85 as its MSRV, and CI pins 1.85.0 for a locked, all-target compilation gate.
+- The workspace declares Rust 1.87 as its MSRV, and CI pins 1.87.0 for a locked, all-target compilation gate.
 - The final local production gate recorded in the qualification reports used TencentOS Rust 1.96.0. Formatting and Clippy do not replace the system compiler or PATH.
 - The historical dependency gate scanned 104 locked packages; that result does not qualify later lockfiles. Current checks and their source fingerprints must be recorded separately.
 
@@ -56,7 +56,7 @@ The exact repository results, sanitizer/Miri scope, short transport probe, and f
 are recorded in [game-production-qualification.md](game-production-qualification.md).
 
 
-## Dalek safety update (2026-11-30)
+## Dalek safety update (2026-11-30, historical baseline)
 
 The fresh gate for `d2155c1` failed on
 [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html).
@@ -65,7 +65,7 @@ advisory explicitly excludes X25519 x-only arithmetic used by RNet and Snow.
 This is not evidence of an exploitable RNet handshake, nor an advisory waiver.
 
 The workspace and local Snow copy now require dalek >=5.1.0; main and fuzz locks
-resolve 5.1.0. Rust 1.85 is retained. Snow's Rust sources/build script/tests are
+resolved 5.1.0 at that checkpoint. Rust 1.85 was retained then. Snow's Rust sources/build script/tests were
 unchanged from its pinned release archive, and the import guard checks their
 hashes plus the exact permitted manifest patch. The vendor is a direct path
 dependency excluded from workspace members, so its upstream benchmark dev
@@ -83,3 +83,17 @@ resolver. Independent consumers exercise RNet's existing handshake/pin/encryptio
 regressions. The vendored upstream dev/benchmark suite is not included in this
 claim. Updated-source validation must be recorded separately; pre-update passes
 and the old SDK archive do not qualify this change.
+
+## Snow rollback advisory (2026-12-02)
+
+The refreshed gate rejected upstream Snow 0.10.0 under RUSTSEC-2026-0626.
+A real regression reproduced cipher keystream reuse after a failed write and
+uncommitted remote identity after malformed input. The fork is reimported from
+verified crates.io Snow 0.10.2; the complete upstream rollback fixes are retained,
+along with RNet's separately pinned all-zero X25519 shared-secret rejection.
+Rust MSRV is now 1.87, including CI and qualification commands. Earlier 1.85
+results above are historical. No advisory ignore was added; the upstream sentinel
+now describes the actual 0.10.2 archive, and all source hashes were regenerated
+from that verified archive before the minimal local patch.
+See [upstream fix](https://github.com/mcginty/snow/commit/1727bba89f9b576d17db102811ad50da51ef6af2)
+and [import provenance](../vendor/rnet-snow/UPSTREAM.md).

@@ -4,9 +4,11 @@ using Microsoft.Win32.SafeHandles;
 namespace RNet;
 
 internal sealed class LogState {
-    internal readonly Action<LogRecord> Sink;
+    internal readonly Action<LogRecord>? Sink;
+    internal readonly Func<byte[], bool>? Verifier;
+    internal long VerifierExceptions;
     internal long Exceptions;
-    internal LogState(Action<LogRecord> sink) { Sink = sink; }
+    internal LogState(Action<LogRecord>? sink, Func<byte[], bool>? verifier = null) { Sink = sink; Verifier = verifier; }
 }
 
 internal static unsafe class LogBridge {
@@ -23,7 +25,7 @@ internal static unsafe class LogBridge {
         var state = (LogState)GCHandle.FromIntPtr(user).Target!;
         bool previous = InCallback;
         InCallback = true;
-        try { state.Sink(new LogRecord(timestamp, (LogLevel)level, Native.Text(name, nameLen),
+        try { state.Sink!(new LogRecord(timestamp, (LogLevel)level, Native.Text(name, nameLen),
             runtime, endpoint, session, (Transport)transport, error, correlation, Native.Text(message, messageLen))); }
         catch (Exception) { Interlocked.Increment(ref state.Exceptions); }
         finally { InCallback = previous; }
@@ -32,8 +34,11 @@ internal static unsafe class LogBridge {
 
 /// <summary>SafeHandle leases cover native calls AND copying/releasing returned buffers.</summary>
 internal sealed unsafe class RuntimeOwner : SafeHandleZeroOrMinusOneIsInvalid {
-    private readonly nint logContext;
-    internal RuntimeOwner(ulong runtime, nint context) : base(true) {
+    private nint logContext;
+    internal RuntimeOwner() : base(true) { }
+    // Called once before the owner escapes its constructor. No managed allocation
+    // may intervene between native creation and adoption of its callback root.
+    internal void Adopt(ulong runtime, nint context) {
         SetHandle(unchecked((nint)runtime)); logContext = context;
     }
     private readonly object gate = new();
@@ -51,7 +56,10 @@ internal sealed unsafe class RuntimeOwner : SafeHandleZeroOrMinusOneIsInvalid {
         }
     }
     internal void ReleaseLease() {
-        // DangerousRelease can run native cleanup and join the logger. Never hold gate here.
+        // A lease remains active until DangerousRelease has finished, including any
+        // deferred native cleanup. Close overlapping Dispose may legitimately return
+        // WouldBlock; after Dispose returns the counter is settled. Never hold gate
+        // here: cleanup can join a callback that queries this owner.
         try { DangerousRelease(); }
         finally { lock (gate) { leases--; } }
     }
@@ -91,7 +99,7 @@ internal sealed unsafe class RuntimeOwner : SafeHandleZeroOrMinusOneIsInvalid {
         ulong runtime = unchecked((ulong)handle);
         // A concurrent Dispose may release the last lease inside a logger's metrics query.
         // Native shutdown joins that thread, so hand cleanup to another thread in this case.
-        if (LogBridge.InCallback) {
+        if (LogBridge.InCallback || VerifyBridge.InCallback) {
             ThreadPool.QueueUserWorkItem(_ => Cleanup(runtime, logContext));
             return true;
         }

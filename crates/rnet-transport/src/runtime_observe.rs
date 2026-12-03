@@ -86,12 +86,20 @@ impl NetworkRuntime {
         byte_limit: usize,
         timeout: Duration,
     ) -> Vec<Event> {
-        let events = self
-            .shared
-            .events
-            .poll_with_byte_limit(capacity, byte_limit, timeout);
+        let events = self.poll_with_writable(capacity, byte_limit, timeout);
         let now = Instant::now();
         for event in &events {
+            if event.event_type == rnet_core::EventType::SessionOpened {
+                if let Some(route) = self
+                    .shared
+                    .sessions
+                    .lock()
+                    .expect("session table poisoned")
+                    .get_mut(event.session)
+                {
+                    route.opened_observed = true;
+                }
+            }
             self.shared.latencies.record(
                 LatencyKind::EventQueue,
                 now.saturating_duration_since(event.queued_at),
@@ -144,20 +152,33 @@ impl NetworkRuntime {
     /// Uses lifetime counters/latencies and current gauges without draining windows. This does
     /// not start an HTTP server, invoke a logger, or provide per-player/endpoint labels.
     pub fn prometheus_snapshot(&self) -> String {
-        let metrics = self.metrics_snapshot();
+        self.metrics_snapshot()
+            .prometheus_snapshot(&self.latency_snapshot())
+    }
+
+    /// Reads the current lifecycle state; observation alone does not reserve permission to send
+    /// or open endpoints. Construction starts the runtime, and stop permanently retires it.
+    pub fn lifecycle(&self) -> Lifecycle {
+        self.shared.state.load()
+    }
+}
+
+impl MetricsSnapshot {
+    /// Renders an owned metrics sample plus caller-supplied latency samples as
+    /// Prometheus text. Values are copied observations, never a live atomic view.
+    /// Each latency kind must appear once; game facades include their own logger
+    /// callback measurements. Summaries use seconds; input snapshots use microseconds.
+    pub fn prometheus_snapshot(&self, snapshots: &[LatencyMetricSnapshot]) -> String {
+        let metrics = self;
         let mut output = String::with_capacity(4096);
         macro_rules! counter {
             ($name:literal, $value:expr) => {
-                output.push_str(concat!("# TYPE ", $name, " counter\n", $name, " "));
-                output.push_str(&$value.to_string());
-                output.push('\n');
+                rnet_observe::metric_scalar(&mut output, $name, "counter", $value);
             };
         }
         macro_rules! gauge {
             ($name:literal, $value:expr) => {
-                output.push_str(concat!("# TYPE ", $name, " gauge\n", $name, " "));
-                output.push_str(&$value.to_string());
-                output.push('\n');
+                rnet_observe::metric_scalar(&mut output, $name, "gauge", $value);
             };
         }
         counter!("rnet_frames_received_total", metrics.frames_received);
@@ -168,7 +189,11 @@ impl NetworkRuntime {
         counter!("rnet_send_would_block_total", metrics.send_would_block);
         counter!("rnet_protocol_errors_total", metrics.protocol_errors);
         counter!("rnet_admission_rejected_total", metrics.admission_rejected);
-        output.push_str("# TYPE rnet_admission_rejected_reason_total counter\n");
+        rnet_observe::metric_header(
+            &mut output,
+            "rnet_admission_rejected_reason_total",
+            "counter",
+        );
         for (reason, count) in [
             "endpoint_limit",
             "endpoint_session_limit",
@@ -204,41 +229,30 @@ impl NetworkRuntime {
             "rnet_peak_pending_handshakes",
             metrics.peak_pending_handshakes
         );
+        rnet_observe::metric_header(&mut output, "rnet_session_closed_total", "counter");
         for (index, count) in metrics.session_closed_by_reason.iter().enumerate() {
             let code = -(index as i32);
             output.push_str(&format!(
                 "rnet_session_closed_total{{reason_code=\"{code}\"}} {count}\n"
             ));
         }
-        for metric in self.latency_snapshot() {
-            let kind = metric.kind as u32;
-            let latency = metric.latency;
-            for (quantile, value) in [
-                ("0.5", latency.p50_us),
-                ("0.9", latency.p90_us),
-                ("0.95", latency.p95_us),
-                ("0.99", latency.p99_us),
-                ("0.999", latency.p999_us),
-            ] {
-                output.push_str(&format!(
-                    "rnet_latency_us{{kind=\"{kind}\",quantile=\"{quantile}\"}} {value}\n"
-                ));
-            }
+        let labels: Vec<_> = snapshots
+            .iter()
+            .map(|metric| format!("kind=\"{}\"", metric.kind as u32))
+            .collect();
+        let latencies: Vec<_> = labels
+            .iter()
+            .zip(snapshots)
+            .map(|(label, metric)| (label.as_str(), metric.latency))
+            .collect();
+        rnet_observe::metric_latencies(&mut output, "rnet_latency", &latencies);
+        rnet_observe::metric_header(&mut output, "rnet_latency_samples_total", "counter");
+        for (label, latency) in latencies {
             output.push_str(&format!(
-                "rnet_latency_samples_total{{kind=\"{kind}\"}} {}\n",
+                "rnet_latency_samples_total{{{label}}} {}\n",
                 latency.sample_count
-            ));
-            output.push_str(&format!(
-                "rnet_latency_max_us{{kind=\"{kind}\"}} {}\n",
-                latency.max_us
             ));
         }
         output
-    }
-
-    /// Reads the current lifecycle state; observation alone does not reserve permission to send
-    /// or open endpoints. Construction starts the runtime, and stop permanently retires it.
-    pub fn lifecycle(&self) -> Lifecycle {
-        self.shared.state.load()
     }
 }

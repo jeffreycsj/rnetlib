@@ -41,17 +41,54 @@ pub(crate) async fn flush_deferred(
         if !session_active(shared, *session) || controller.is_transitioning() {
             continue;
         }
-        let Some(outbound) = deferred.get_mut(&peer).and_then(VecDeque::pop_front) else {
+        let Some(mut outbound) = deferred
+            .get_mut(&peer)
+            .and_then(|queue| wire.pop_deferred(peer, queue))
+        else {
             continue;
         };
         *deferred_count = deferred_count.saturating_sub(1);
-        let Some(outbound) = outbound.resolve_latest() else {
-            if deferred.get(&peer).is_some_and(VecDeque::is_empty) {
-                deferred.remove(&peer);
+        let admitted = outbound.try_resolve_latest(|candidate| {
+            let protected = candidate.require_encryption
+                || candidate.kind == OutboundKind::GameControl
+                || controller.mode() == rnet_protocol::control::SecurityMode::Encrypted;
+            let overhead = if protected {
+                crate::adaptive_codec::ENCRYPTED_UDP_WIRE_OVERHEAD
+            } else {
+                20
+            };
+            wire.check_send_capacity(
+                peer,
+                candidate.bytes.len().saturating_add(overhead),
+                candidate.kind == OutboundKind::GameControl,
+            )
+        });
+        match admitted {
+            Ok(true) => {}
+            Ok(false) => {
+                if deferred.get(&peer).is_some_and(VecDeque::is_empty) {
+                    deferred.remove(&peer);
+                }
+                continue;
             }
-            continue;
-        };
+            Err(error) if error.code() == rnet_core::ErrorCode::WouldBlock => {
+                deferred.entry(peer).or_default().push_front(outbound);
+                *deferred_count += 1;
+                continue;
+            }
+            Err(error) => {
+                remove_session_with_error(shared, *session, "datagram_deferred_admission", error);
+                continue;
+            }
+        }
         let record = match outbound.kind {
+            OutboundKind::Data if outbound.require_encryption => protected_record(
+                transport,
+                controller.epoch(),
+                ProtectedKind::Data,
+                &outbound.bytes,
+                shared.config.max_body_len,
+            ),
             OutboundKind::Data => data_record(
                 transport,
                 controller,
@@ -68,7 +105,13 @@ pub(crate) async fn flush_deferred(
         };
         let result = match record {
             Ok(record) => wire
-                .send(socket, peer, &record, shared.config.max_datagram_size)
+                .send(
+                    socket,
+                    peer,
+                    &record,
+                    shared.config.max_datagram_size,
+                    outbound.kind == OutboundKind::GameControl,
+                )
                 .await
                 .map_err(|error| ("datagram_deferred_write", error)),
             Err(error) => Err(("datagram_deferred_encode", error)),
@@ -83,7 +126,8 @@ pub(crate) async fn flush_deferred(
                     .metrics
                     .bytes_sent
                     .fetch_add(outbound.bytes.len() as u64, Ordering::Relaxed);
-                if controller.mode() == rnet_protocol::control::SecurityMode::Encrypted
+                if outbound.require_encryption
+                    || controller.mode() == rnet_protocol::control::SecurityMode::Encrypted
                     || outbound.kind == OutboundKind::GameControl
                 {
                     if let Some(rekey) = automatic_rekeys.get_mut(&peer) {

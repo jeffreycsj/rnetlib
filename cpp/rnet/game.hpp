@@ -2,6 +2,9 @@
 #define RNET_GAME_HPP
 
 #include "rnet/game_types.hpp"
+#include "rnet/game_observe.hpp"
+
+#include "rnet/peer_verifier.hpp"
 
 namespace rnet {
 
@@ -80,13 +83,21 @@ class GameRuntime {
     check(rnet_game_runtime_create(&config, &security, &handle_));
   }
 
+  /// Runtime-owned custom trust; config.logger remains available for a separate logger.
+  GameRuntime(const rnet_game_config_t &config, const Keypair &client_key, ServerVerifier verifier)
+      : verifier_(new detail::VerifierState(std::move(verifier))) {
+    check_abi();
+    auto security = verifier_->security(client_key);
+    check(rnet_game_runtime_create(&config, &security, &handle_));
+  }
+
   /// Unique ownership: runtime resources cannot be copied.
   GameRuntime(const GameRuntime &) = delete;
   /// Unique ownership: use move to transfer the handle.
   GameRuntime &operator=(const GameRuntime &) = delete;
 
   /// Transfers ownership; other becomes empty. No concurrent calls may use either object.
-  GameRuntime(GameRuntime &&other) noexcept : handle_(other.handle_) {
+  GameRuntime(GameRuntime &&other) noexcept : handle_(other.handle_), verifier_(std::move(other.verifier_)) {
     other.handle_ = 0;
   }
 
@@ -95,6 +106,7 @@ class GameRuntime {
     if (this != &other) {
       reset();
       handle_ = other.handle_;
+      verifier_ = std::move(other.verifier_);
       other.handle_ = 0;
     }
     return *this;
@@ -124,7 +136,7 @@ class GameRuntime {
 
   /// Starts join and returns endpoint, not session. DNS may wait; poll until SESSION_READY.
   rnet_endpoint_t connect(const GameClientOptions &options) const {
-    const rnet_game_client_config_t config = client_config(options);
+    const rnet_game_client_config_t config = detail::game_client_config(options);
     rnet_endpoint_t endpoint = 0;
     check(rnet_game_client_connect(handle_, &config, &endpoint));
     return endpoint;
@@ -136,7 +148,7 @@ class GameRuntime {
   rnet_endpoint_t connect_resume(const GameClientOptions &options,
                                  rnet_session_t old_session,
                                  const std::vector<uint8_t> &ticket) const {
-    const rnet_game_client_config_t config = client_config(options);
+    const rnet_game_client_config_t config = detail::game_client_config(options);
     rnet_endpoint_t endpoint = 0;
     check(rnet_game_client_resume_connect(handle_, &config, old_session,
                                          bytes(ticket), &endpoint));
@@ -190,6 +202,29 @@ class GameRuntime {
   /// Answers AUTH_REQUEST/RESUME_REQUEST; accept=true is not readiness. Wait for READY/RESUMED.
   void auth_decide(rnet_session_t session, bool accept) const {
     check(rnet_game_auth_decide(handle_, session, accept ? 1U : 0U));
+  }
+
+  /// Copies size bytes from caller-owned memory before returning; null is allowed only for zero size.
+  /// Success is local queue admission; not-ready, oversize and backpressure throw Error.
+  void send(rnet_session_t session, const void *payload, size_t size) const {
+    check(rnet_game_send(handle_, session, bytes(payload, size)));
+  }
+
+  /// Binary buffer send with metadata/priority/expiry; caller must not mutate during the call.
+  void send(rnet_session_t session, const void *payload, size_t size,
+            const GameSendOptions &options) const {
+    send_with_options(session, bytes(payload, size), options);
+  }
+
+  /// Copies a replaceable snapshot; null is valid only for an empty buffer. Key zero is valid.
+  void send_latest(rnet_session_t session, uint64_t key, const void *payload, size_t size) const {
+    check(rnet_game_send_latest(handle_, session, key, bytes(payload, size)));
+  }
+
+  /// Copies a snapshot with an explicit tick, including zero; byte ownership stays with the caller.
+  void send_latest_with_tick(rnet_session_t session, uint64_t key, const void *payload,
+                            size_t size, uint32_t tick) const {
+    check(rnet_game_send_latest_with_tick(handle_, session, key, bytes(payload, size), tick));
   }
 
   /// Copies opaque payload to Normal queue of a ready session; empty is valid. Poll forwards it.
@@ -468,6 +503,19 @@ class GameRuntime {
     return result;
   }
 
+  /// Attempts ordinary/priority work; returned admissions are not delivery. Continue polling.
+  size_t flush_scheduled(size_t capacity) const {
+    size_t forwarded = 0;
+    check(rnet_game_flush_scheduled(handle_, capacity, &forwarded));
+    return forwarded;
+  }
+
+  /// Per-kind cumulative or rotating-window microsecond histograms; zero samples unavailable.
+  /// Draining does not reset lifetime totals; this is distinct from heartbeat RTT.
+  std::vector<LatencyMetric> latency_metrics(bool drain_window = false) const {
+    return detail::game_latency_metrics(handle_, drain_window);
+  }
+
   /// Stops I/O with send-drain budget in milliseconds (zero=no drain); keeps handle for poll/close.
   /// On Error(WOULD_BLOCK), poll pending events then retry; never call from logger callback.
   void stop(uint32_t drain_timeout_ms = 0) {
@@ -482,6 +530,7 @@ class GameRuntime {
     stop();
     check(rnet_game_runtime_destroy(handle_));
     handle_ = 0;
+    verifier_.reset();
   }
 
 private:
@@ -500,21 +549,9 @@ private:
     check(rnet_game_send_ex(handle_, session, payload, &raw));
   }
 
-  static rnet_game_client_config_t client_config(
-      const GameClientOptions &options) {
-    rnet_game_client_config_t config{};
-    config.struct_size = sizeof(config);
-    config.abi_version = RNET_ABI_VERSION;
-    config.transport = static_cast<uint32_t>(options.transport);
-    config.remote_host = bytes(options.host);
-    config.remote_port = options.port;
-    config.join_ticket = bytes(options.join_ticket);
-    config.protocol_id = options.protocol.id;
-    config.min_version = options.protocol.min_version;
-    config.max_version = options.protocol.max_version;
-    config.build_id = options.protocol.build_id;
-    config.capabilities = options.protocol.capabilities;
-    return config;
+  static rnet_slice_t bytes(const void *value, size_t size) {
+    if (value == nullptr && size != 0) throw std::invalid_argument("payload is null for nonzero size");
+    return {static_cast<const uint8_t *>(value), size};
   }
 
   static rnet_slice_t bytes(const std::string &value) {
@@ -529,11 +566,15 @@ private:
     if (handle_ == 0)
       return;
     (void)rnet_game_runtime_stop(handle_, 0);
-    (void)rnet_game_runtime_destroy(handle_);
+    // Failed best-effort destruction retains native ownership. Keep its callback
+    // root alive as well; callers needing checked cleanup must use close().
+    if (rnet_game_runtime_destroy(handle_) != RNET_OK) (void)verifier_.release();
+    else verifier_.reset();
     handle_ = 0;
   }
 
   rnet_runtime_t handle_ = 0;
+  std::unique_ptr<detail::VerifierState> verifier_;
 };
 
 }  // namespace rnet

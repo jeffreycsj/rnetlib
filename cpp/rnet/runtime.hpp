@@ -5,6 +5,8 @@
 
 #include <utility>
 
+#include "rnet/peer_verifier.hpp"
+
 namespace rnet {
 
 /// Transport selected once when opening an endpoint; never passed on each send.
@@ -69,13 +71,21 @@ class Runtime {
     check(rnet_runtime_create(&config, &security, &handle_));
   }
 
+  /// Runtime-owned custom trust; config.logger remains available for a separate logger.
+  Runtime(const rnet_config_t &config, const Keypair &client_key, ServerVerifier verifier)
+      : verifier_(new detail::VerifierState(std::move(verifier))) {
+    check_abi();
+    auto security = verifier_->security(client_key);
+    check(rnet_runtime_create(&config, &security, &handle_));
+  }
+
   /// Unique ownership: runtime resources cannot be copied.
   Runtime(const Runtime &) = delete;
   /// Unique ownership: transfer with move instead.
   Runtime &operator=(const Runtime &) = delete;
 
   /// Transfers ownership and empties other; externally serialize both objects' lifetimes.
-  Runtime(Runtime &&other) noexcept : handle_(other.handle_) {
+  Runtime(Runtime &&other) noexcept : handle_(other.handle_), verifier_(std::move(other.verifier_)) {
     other.handle_ = 0;
   }
 
@@ -84,6 +94,7 @@ class Runtime {
     if (this != &other) {
       reset();
       handle_ = other.handle_;
+      verifier_ = std::move(other.verifier_);
       other.handle_ = 0;
     }
     return *this;
@@ -217,8 +228,9 @@ class Runtime {
       }
       // Release copied payloads promptly; the guard owns only the remaining tokens.
       if (source.buffer_token != 0) {
-        check(rnet_buffer_release(handle_, source.buffer_token));
-        source.buffer_token = 0;
+        const uint64_t token = source.buffer_token;
+        source.buffer_token = 0;  // transfer ownership before a checked call can throw
+        check(rnet_buffer_release(handle_, token));
       }
       result.push_back(std::move(event));
     }
@@ -317,6 +329,7 @@ class Runtime {
     stop();
     check(rnet_runtime_destroy(handle_));
     handle_ = 0;
+    verifier_.reset();
   }
 
  private:
@@ -325,11 +338,15 @@ class Runtime {
       return;
     }
     (void)rnet_runtime_stop(handle_, 0);
-    (void)rnet_runtime_destroy(handle_);
+    // Failed best-effort destruction retains native ownership. Keep its callback
+    // root alive as well; callers needing checked cleanup must use close().
+    if (rnet_runtime_destroy(handle_) != RNET_OK) (void)verifier_.release();
+    else verifier_.reset();
     handle_ = 0;
   }
 
   rnet_runtime_t handle_ = 0;
+  std::unique_ptr<detail::VerifierState> verifier_;
 };
 
 }  // namespace rnet

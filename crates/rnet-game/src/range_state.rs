@@ -55,6 +55,8 @@ pub(crate) struct ClientPending {
 pub(crate) enum Phase {
     /// Server selected a version but still needs transport authorization/open completion.
     ServerAwaitOpen,
+    /// Replacement waits for old pending commands and restoration of its committed mode.
+    ServerAwaitSecurity,
     /// SELECT was attempted; only a matching ACK can permit local readiness publication.
     ServerAwaitAck,
     /// Matching ACK accepted and READY admitted; duplicate ACKs resend READY without republishing.
@@ -115,6 +117,7 @@ struct CompletedEvent {
 }
 
 pub(crate) struct RangeRuntimeState {
+    due: crate::timers::Deadlines,
     pub(crate) server_endpoints: HashMap<Handle, GameProtocol>,
     pub(crate) client_endpoints: HashMap<Handle, ClientPending>,
     pub(crate) sessions: HashMap<Handle, RangeSession>,
@@ -136,6 +139,7 @@ pub(crate) struct RangeRuntimeState {
 impl RangeRuntimeState {
     pub(crate) fn with_buffer_limits(max_messages: usize, max_bytes: usize) -> Self {
         Self {
+            due: Default::default(),
             server_endpoints: HashMap::new(),
             client_endpoints: HashMap::new(),
             sessions: HashMap::new(),
@@ -153,10 +157,34 @@ impl RangeRuntimeState {
         }
     }
 
+    pub(crate) fn insert_session(&mut self, session: Handle, state: RangeSession) {
+        self.sessions.insert(session, state);
+        self.refresh_deadline(session);
+    }
+
+    pub(crate) fn refresh_deadline(&mut self, session: Handle) {
+        let next = self
+            .sessions
+            .get(&session)
+            .and_then(|state| match state.phase {
+                Phase::ServerAwaitAck | Phase::ClientAwaitReady => {
+                    Some(state.deadline.min(state.next_retry))
+                }
+                Phase::ClientAwaitSelect | Phase::ServerAwaitSecurity => Some(state.deadline),
+                Phase::ServerAwaitOpen | Phase::ServerReady | Phase::ClientReady => None,
+            });
+        self.due.set(session, next);
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.due.next()
+    }
+
     /// Drops all endpoint/session state while retaining the configured runtime budget. A stopped
     /// runtime may be inspected again, so resetting must not silently replace finite limits with
     /// an unbounded default.
     pub(crate) fn clear(&mut self) {
+        self.due.clear();
         self.server_endpoints.clear();
         self.client_endpoints.clear();
         self.sessions.clear();
@@ -177,6 +205,7 @@ impl RangeRuntimeState {
     }
 
     pub(crate) fn forget_session(&mut self, session: Handle) {
+        self.due.set(session, None);
         if let Some(state) = self.sessions.remove(&session) {
             self.release_reservation(state.buffered.len(), state.buffered_bytes);
         }
@@ -330,6 +359,7 @@ impl RangeRuntimeState {
     /// Moves early data behind the ready event without releasing its runtime reservation. Bytes
     /// remain charged until the application actually polls them or the session is forgotten.
     pub(crate) fn complete_buffered(&mut self, session: Handle) {
+        self.refresh_deadline(session);
         let Some(state) = self.sessions.get_mut(&session) else {
             return;
         };
@@ -377,24 +407,25 @@ impl RangeRuntimeState {
     ) -> (Vec<(Handle, [u8; CONTROL_LEN])>, Vec<Handle>) {
         let mut retries = Vec::new();
         let mut expired = Vec::new();
-        for (&session, state) in &mut self.sessions {
-            let operation = match state.phase {
-                Phase::ServerAwaitAck => SELECT,
-                Phase::ClientAwaitReady => ACK,
-                Phase::ClientAwaitSelect => {
-                    if now >= state.deadline {
-                        expired.push(session);
-                    }
-                    continue;
-                }
-                Phase::ServerAwaitOpen | Phase::ServerReady | Phase::ClientReady => continue,
+        for session in self.due.pop_due(now) {
+            let Some(state) = self.sessions.get_mut(&session) else {
+                continue;
             };
             if now >= state.deadline {
                 expired.push(session);
-            } else if now >= state.next_retry {
+                // The caller retires expired candidates. Do not enqueue another expiry.
+                continue;
+            }
+            let operation = match state.phase {
+                Phase::ServerAwaitAck => Some(SELECT),
+                Phase::ClientAwaitReady => Some(ACK),
+                _ => None,
+            };
+            if let Some(operation) = operation.filter(|_| now >= state.next_retry) {
                 state.next_retry = now + RETRY_INTERVAL;
                 retries.push((session, state.control(operation)));
             }
+            self.refresh_deadline(session);
         }
         (retries, expired)
     }
@@ -476,12 +507,8 @@ mod tests {
     fn dropped_select_and_ack_are_retried_at_a_bounded_interval() {
         let now = Instant::now();
         let mut state = runtime_state();
-        state
-            .sessions
-            .insert(21, session(Phase::ServerAwaitAck, now));
-        state
-            .sessions
-            .insert(22, session(Phase::ClientAwaitReady, now));
+        state.insert_session(21, session(Phase::ServerAwaitAck, now));
+        state.insert_session(22, session(Phase::ClientAwaitReady, now));
 
         let (mut retries, expired) = state.due_controls(now);
         retries.sort_by_key(|(session, _)| *session);
@@ -511,7 +538,7 @@ mod tests {
             (34, Phase::ServerReady),
             (35, Phase::ClientReady),
         ] {
-            state.sessions.insert(handle, session(phase, now));
+            state.insert_session(handle, session(phase, now));
         }
 
         let (retries, mut expired) = state.due_controls(now + NEGOTIATION_TIMEOUT);
@@ -524,12 +551,8 @@ mod tests {
     fn early_message_budget_is_runtime_wide_and_held_until_application_poll() {
         let now = Instant::now();
         let mut state = RangeRuntimeState::with_buffer_limits(1, 4);
-        state
-            .sessions
-            .insert(41, session(Phase::ClientAwaitReady, now));
-        state
-            .sessions
-            .insert(42, session(Phase::ClientAwaitReady, now));
+        state.insert_session(41, session(Phase::ClientAwaitReady, now));
+        state.insert_session(42, session(Phase::ClientAwaitReady, now));
 
         let message = |session, payload: &'static [u8]| GameMessage {
             endpoint: 1,
@@ -572,15 +595,9 @@ mod tests {
     fn closing_negotiating_session_releases_its_early_message_budget() {
         let now = Instant::now();
         let mut state = RangeRuntimeState::with_buffer_limits(1, 4);
-        state
-            .sessions
-            .insert(51, session(Phase::ServerAwaitAck, now));
-        state
-            .sessions
-            .insert(52, session(Phase::ServerAwaitAck, now));
-        state
-            .sessions
-            .insert(53, session(Phase::ServerAwaitAck, now));
+        state.insert_session(51, session(Phase::ServerAwaitAck, now));
+        state.insert_session(52, session(Phase::ServerAwaitAck, now));
+        state.insert_session(53, session(Phase::ServerAwaitAck, now));
         let message = |session| GameMessage {
             endpoint: 1,
             session,
@@ -607,9 +624,7 @@ mod tests {
     #[test]
     fn ordinary_and_early_budgets_are_independent_and_cleanup_returns_both() {
         let mut state = RangeRuntimeState::with_buffer_limits(2, 4);
-        state
-            .sessions
-            .insert(1, session(Phase::ClientAwaitReady, Instant::now()));
+        state.insert_session(1, session(Phase::ClientAwaitReady, Instant::now()));
         let message = |session, payload: &'static [u8]| GameMessage {
             endpoint: 1,
             session,

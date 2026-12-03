@@ -169,6 +169,7 @@ fn establish_pair_with_config(
         .expect("listener");
     let client = runtime
         .connect_host(HostClientConfig {
+            bind_addr: None,
             transport,
             host: "localhost".to_owned(),
             port: runtime.endpoint_local_addr(listener).unwrap().port(),
@@ -638,4 +639,97 @@ fn adaptive_udp_reclaims_an_idle_established_peer() {
         closed.expect("idle UDP peer was not reclaimed").status,
         ErrorCode::Timeout
     );
+}
+
+#[test]
+fn oversize_noise_sends_fail_synchronously_and_leave_session_usable() {
+    for transport in [Transport::Tcp, Transport::Kcp] {
+        for mode in [SecurityMode::Encrypted, SecurityMode::Plaintext] {
+            let mut config = RuntimeConfig::default();
+            config.security_policy.allow_plaintext_business_data = true;
+            let (runtime, _, _, client) = establish_pair_with_config(transport, mode, config);
+            let payload = vec![7; 65_495];
+            assert_eq!(
+                runtime
+                    .validate_payload_len(client, payload.len())
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::MessageTooLarge
+            );
+            assert_eq!(
+                runtime.send(client, &payload).unwrap_err().code(),
+                ErrorCode::MessageTooLarge
+            );
+            assert_eq!(
+                runtime
+                    .send_payload_latest(client, 1, &payload)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::MessageTooLarge
+            );
+            assert_eq!(
+                runtime
+                    .send_game_control(client, &vec![0; 65_515])
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::MessageTooLarge
+            );
+            runtime.send(client, &payload[..65_494]).unwrap();
+            assert_message(
+                &runtime,
+                &payload[..65_494],
+                "largest protected message remains deliverable",
+            );
+            runtime.send(client, b"still alive").unwrap();
+            assert_message(
+                &runtime,
+                b"still alive",
+                "oversize rejection keeps connection",
+            );
+        }
+    }
+}
+
+#[test]
+fn small_kcp_mtu_enforces_message_fragment_limit_before_admission() {
+    let config = RuntimeConfig {
+        max_datagram_size: 128,
+        ..RuntimeConfig::default()
+    };
+    let (runtime, _, _, client) =
+        establish_pair_with_config(Transport::Kcp, SecurityMode::Encrypted, config);
+    let payload = vec![1; 16 * 1024];
+    assert_eq!(
+        runtime.send(client, &payload).unwrap_err().code(),
+        ErrorCode::MessageTooLarge
+    );
+    runtime.send(client, b"alive").unwrap();
+    assert_message(
+        &runtime,
+        b"alive",
+        "KCP oversize rejection keeps connection",
+    );
+}
+
+#[test]
+fn closed_datagram_clients_reclaim_endpoint_and_socket() {
+    for transport in [Transport::Udp, Transport::Kcp] {
+        let (runtime, listener, _, client) = establish_pair(transport, SecurityMode::Encrypted);
+        let endpoint = runtime.poll_events(128, Duration::ZERO);
+        drop(endpoint);
+        runtime.close_session(client, ErrorCode::Cancelled).unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        while runtime.metrics_snapshot().current_endpoints != 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            runtime.metrics_snapshot().current_endpoints,
+            1,
+            "client endpoint leaked for {transport:?}"
+        );
+        assert!(
+            runtime.endpoint_local_addr(listener).is_ok(),
+            "shared listener was closed"
+        );
+    }
 }

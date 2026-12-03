@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Verify a manifest-only Snow fork; updating pins requires upstream patch review."""
+"""Verify the exact reviewed Snow manifest and contributory-DH source patch."""
 import hashlib
 import json
 from pathlib import Path
 
-ARCHIVE = '599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82'
-INVENTORY = 'f98199145b4a58ed380947dda097f193dba2135b8b5212a343f5d7cae23dd9fc'
+ARCHIVE = 'dd7f01aca7063954ab1efe91709da064b8f069ca38324e163472b29c6a2ea445'
+INVENTORY = 'c1ce7d2bda74a1f8f003d5304b88c7c1dba1514ee0223d814edb8ae3ac24b595'
 
+# Reviewed delta: reject all-zero X25519 shared secrets before copying them out.
+# Keep the immutable upstream inventory so the original source remains auditable.
+PATCHED_SOURCES = {"src/resolvers/default.rs": "13cfad3e40cd8cde421b43761cae055ac8af1d58e6ad641decaa347c57ff24ca"}
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -30,18 +33,18 @@ def verify(directory):
         if actual != permitted:
             raise ValueError('Snow file inventory differs from the reviewed import')
         for relative, expected in data['files'].items():
-            if digest(directory / relative) != expected:
+            if digest(directory / relative) != PATCHED_SOURCES.get(relative, expected):
                 raise ValueError(f'Snow upstream file changed: {relative}')
         original = (directory / 'Cargo.toml.upstream').read_text()
         patched = original.replace('[package]\n', '[package]\npublish = false\n', 1)
         patched = patched.replace('name = "snow"', 'name = "rnet-snow"', 1)
-        patched = patched.replace('version = "0.10.0"', 'version = "0.1.0"', 1)
-        patched = patched.replace('[dependencies.curve25519-dalek]\nversion = "4.1.3"',
+        patched = patched.replace('version = "0.10.2"', 'version = "0.1.0"', 1)
+        patched = patched.replace('[dependencies.curve25519-dalek]\nversion = "5.1"',
                                   '[dependencies.curve25519-dalek]\nversion = "5.1.0"')
         if (directory / 'Cargo.toml').read_text() != patched:
             raise ValueError('Snow manifest exceeds the approved identity/dependency patch')
         sentinel = ('# Advisory sentinel for the upstream identity, not a build graph.\nversion = 3\n\n'
-                    '[[package]]\nname = "snow"\nversion = "0.10.0"\n'
+                    '[[package]]\nname = "snow"\nversion = "0.10.2"\n'
                     'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
                     f'checksum = "{ARCHIVE}"\n')
         if (directory / 'upstream.Cargo.lock').read_text() != sentinel:
@@ -54,4 +57,4 @@ def verify(directory):
 
 if __name__ == '__main__':
     verify(Path(__file__).resolve().parents[1] / 'vendor/rnet-snow')
-    print('Verified Snow sources and manifest-only patch')
+    print('Verified Snow source pins, manifest edits and contributory-DH patch')

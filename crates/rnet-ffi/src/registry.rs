@@ -56,6 +56,7 @@ static RUNTIMES: OnceLock<Mutex<HandleTable<Arc<RuntimeEntry>>>> = OnceLock::new
 
 thread_local! {
     pub(crate) static IN_LOG_CALLBACK: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static IN_VERIFY_CALLBACK: Cell<bool> = const { Cell::new(false) };
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
 }
 
@@ -68,6 +69,19 @@ fn set_last_error(message: &str) {
 
 pub(crate) fn last_error_ptr() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Prevent worker callbacks from synchronously joining their own runtime.
+pub(crate) struct VerifyCallbackGuard(bool);
+impl VerifyCallbackGuard {
+    pub(crate) fn enter() -> Self {
+        Self(IN_VERIFY_CALLBACK.with(|flag| flag.replace(true)))
+    }
+}
+impl Drop for VerifyCallbackGuard {
+    fn drop(&mut self) {
+        IN_VERIFY_CALLBACK.with(|flag| flag.set(self.0));
+    }
 }
 
 pub(crate) struct LogCallbackGuard;

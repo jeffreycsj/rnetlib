@@ -78,7 +78,15 @@ impl AdmissionController {
         let key = ip_key(ip, self.0.ipv6_prefix_bits);
         let mut entries = self.0.entries.lock().expect("IP admission table poisoned");
         if !entries.contains_key(&key) && entries.len() >= self.0.max_entries {
-            entries.retain(|_, entry| entry.active != 0 || entry.tokens < f64::from(self.0.burst));
+            entries.retain(|_, entry| {
+                // Idle entries retain their rate-limit debt until enough monotonic time has
+                // passed. Reclaiming them earlier would let IP churn bypass the token bucket.
+                if entry.active != 0 {
+                    return true;
+                }
+                refill(entry, now, self.0.refill_per_second, self.0.burst);
+                entry.tokens < f64::from(self.0.burst)
+            });
             if entries.len() >= self.0.max_entries {
                 return Err(AdmissionReject::Table);
             }
@@ -88,12 +96,7 @@ impl AdmissionController {
             tokens: f64::from(self.0.burst),
             updated_at: now,
         });
-        let elapsed = now
-            .saturating_duration_since(entry.updated_at)
-            .as_secs_f64();
-        entry.tokens = (entry.tokens + elapsed * f64::from(self.0.refill_per_second))
-            .min(f64::from(self.0.burst));
-        entry.updated_at = now;
+        refill(entry, now, self.0.refill_per_second, self.0.burst);
         if entry.active >= self.0.max_active {
             return Err(AdmissionReject::Active);
         }
@@ -121,8 +124,16 @@ impl Drop for AdmissionPermit {
     }
 }
 
+fn refill(entry: &mut Entry, now: Instant, rate: u32, burst: u32) {
+    let elapsed = now
+        .saturating_duration_since(entry.updated_at)
+        .as_secs_f64();
+    entry.tokens = (entry.tokens + elapsed * f64::from(rate)).min(f64::from(burst));
+    entry.updated_at = entry.updated_at.max(now);
+}
+
 fn ip_key(ip: IpAddr, ipv6_prefix_bits: u8) -> IpKey {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(ip) => IpKey::V4(ip.octets()),
         IpAddr::V6(ip) => {
             let mut octets = ip.octets();
@@ -166,5 +177,55 @@ mod tests {
         assert!(controller
             .try_acquire_at(ip, now + Duration::from_secs(1))
             .is_ok());
+    }
+    #[test]
+    fn full_table_reclaims_only_idle_refilled_buckets() {
+        let controller = AdmissionController::new(1, 1, 1, 1, 64);
+        let now = Instant::now();
+        let first = controller
+            .try_acquire_at("192.0.2.1".parse().unwrap(), now)
+            .unwrap();
+        let other = "192.0.2.2".parse().unwrap();
+        assert_eq!(
+            controller
+                .try_acquire_at(other, now + Duration::from_secs(2))
+                .unwrap_err(),
+            AdmissionReject::Table
+        );
+        drop(first);
+        assert_eq!(
+            controller.try_acquire_at(other, now).unwrap_err(),
+            AdmissionReject::Table
+        );
+        assert!(controller
+            .try_acquire_at(other, now + Duration::from_secs(2))
+            .is_ok());
+    }
+
+    #[test]
+    fn mapped_ipv4_uses_ipv4_identity_not_the_shared_ipv6_prefix() {
+        let controller = AdmissionController::new(1, 100, 100, 8, 64);
+        let now = Instant::now();
+        let _first = controller
+            .try_acquire_at("::ffff:192.0.2.1".parse().unwrap(), now)
+            .unwrap();
+        let _second = controller
+            .try_acquire_at("::ffff:192.0.2.2".parse().unwrap(), now)
+            .unwrap();
+        assert_eq!(
+            controller
+                .try_acquire_at("192.0.2.1".parse().unwrap(), now)
+                .unwrap_err(),
+            AdmissionReject::Active
+        );
+        let _native = controller
+            .try_acquire_at("2001:db8::1".parse().unwrap(), now)
+            .unwrap();
+        assert_eq!(
+            controller
+                .try_acquire_at("2001:db8::2".parse().unwrap(), now)
+                .unwrap_err(),
+            AdmissionReject::Active
+        );
     }
 }

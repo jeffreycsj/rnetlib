@@ -170,3 +170,56 @@ pub unsafe extern "C" fn rnet_game_prometheus_snapshot(
         Ok(())
     })
 }
+
+#[no_mangle]
+/// Returns game-runtime transport/log-callback latency histograms, measured in microseconds.
+/// This is not heartbeat RTT or end-to-end business latency. Zero samples means unavailable.
+/// capacity=0 only queries required count and never drains; positive insufficient capacity
+/// fails without rotating windows. drain_window=0 reads lifetime totals; nonzero drains the
+/// independent interval histograms, without changing lifetime totals. Kinds rotate separately.
+///
+/// # Safety
+/// out_count must be writable; metrics must hold capacity aligned entries when capacity > 0.
+pub unsafe extern "C" fn rnet_game_latency_snapshot(
+    runtime: u64,
+    metrics: *mut crate::abi::RnetLatencyMetric,
+    capacity: usize,
+    out_count: *mut usize,
+    drain_window: u32,
+) -> i32 {
+    ffi_status(|| {
+        if out_count.is_null() {
+            return invalid_argument("latency metric count output is null");
+        }
+        let entry = game_registry::lease(runtime)?;
+        unsafe { out_count.write(rnet_transport::LATENCY_KIND_COUNT) };
+        if capacity == 0 {
+            return Ok(());
+        }
+        if metrics.is_null() || capacity < rnet_transport::LATENCY_KIND_COUNT {
+            return invalid_argument("latency metrics output is null or too small");
+        }
+        let snapshots = if drain_window == 0 {
+            entry.runtime.latency_snapshot()
+        } else {
+            entry.runtime.drain_latency_window()
+        };
+        for (index, metric) in snapshots.into_iter().enumerate() {
+            let latency = metric.latency;
+            unsafe {
+                metrics.add(index).write(crate::abi::RnetLatencyMetric {
+                    struct_size: std::mem::size_of::<crate::abi::RnetLatencyMetric>() as u32,
+                    kind: metric.kind as u32,
+                    sample_count: latency.sample_count,
+                    p50_us: latency.p50_us,
+                    p90_us: latency.p90_us,
+                    p95_us: latency.p95_us,
+                    p99_us: latency.p99_us,
+                    p999_us: latency.p999_us,
+                    max_us: latency.max_us,
+                })
+            };
+        }
+        Ok(())
+    })
+}

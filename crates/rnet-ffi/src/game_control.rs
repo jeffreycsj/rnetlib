@@ -44,3 +44,29 @@ pub extern "C" fn rnet_game_security_set(runtime: u64, session: u64, encrypted: 
             .set_encryption(session, encrypted == 1)
     })
 }
+
+#[no_mangle]
+/// Attempts at most capacity ordinary/priority messages; reports transport admissions,
+/// not delivery. Backpressure retains pending work. Zero validates the handle without
+/// sending. Does not drive timers or consume events; continue positive-capacity poll.
+/// May wait for the game poll lock. Errors zero out_forwarded except when it is null.
+///
+/// # Safety
+/// out_forwarded must point to aligned writable size_t storage for this call.
+pub unsafe extern "C" fn rnet_game_flush_scheduled(
+    runtime: u64,
+    capacity: usize,
+    out_forwarded: *mut usize,
+) -> i32 {
+    ffi_status(|| {
+        if out_forwarded.is_null() {
+            return invalid_argument("scheduled flush output is null");
+        }
+        unsafe { out_forwarded.write(0) };
+        let forwarded = game_registry::lease(runtime)?
+            .runtime
+            .flush_scheduled(capacity);
+        unsafe { out_forwarded.write(forwarded) };
+        Ok(())
+    })
+}

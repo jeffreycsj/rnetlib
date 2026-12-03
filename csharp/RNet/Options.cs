@@ -49,6 +49,12 @@ public sealed class RNetException : Exception {
 /// <remarks>Nullable fields keep native defaults when null; nonnullable zero fallback is documented per field.
 /// Invalid settings throw RNetException. Queue admission failures use code -4.</remarks>
 public sealed class GameOptions {
+    /// <summary>Single-runtime resume ticket TTL, milliseconds. Zero selects 30000; otherwise 1..300000.</summary>
+    public ulong ResumeTicketTtlMs { get; init; }
+    /// <summary>Outstanding resume ticket cap; zero selects 65536.</summary>
+    public ulong MaxResumeTickets { get; init; }
+    /// <summary>Optional custom network-quality thresholds; null selects defaults, copied at creation.</summary>
+    public GameQualityPolicy? QualityPolicy { get; init; }
     /// <summary>Permits local server plaintext business mode; false by default. Clients follow server policy
     /// independently. Plaintext has no confidentiality or integrity.</summary>
     public bool AllowPlaintextBusinessData { get; init; }
@@ -61,7 +67,7 @@ public sealed class GameOptions {
     public uint? WorkerThreads { get; init; }
     /// <summary>Positive transport event-count limit including lifecycle events; null keeps native defaults.</summary>
     public uint? EventQueueCapacity { get; init; }
-    /// <summary>Positive outbound command-count capacity; null keeps native defaults.</summary>
+    /// <summary>Positive application queue capacity; controls have a separate 64-slot lane. Null keeps native defaults.</summary>
     public uint? WriteQueueCapacity { get; init; }
     /// <summary>Positive logical body byte limit, including game-envelope overhead; null keeps native
     /// defaults.</summary>
@@ -71,11 +77,9 @@ public sealed class GameOptions {
     public uint? MaxDatagramBytes { get; init; }
     /// <summary>Positive runtime transport-event payload byte budget; null keeps native defaults.</summary>
     public ulong? MaxEventBytes { get; init; }
-    /// <summary>Positive total transport-send byte budget, including framing reservations; null keeps native
-    /// defaults.</summary>
+    /// <summary>Application send-byte ceiling, including framing. Controls have 64 KiB extra runtime headroom; null keeps native defaults.</summary>
     public ulong? MaxQueuedBytes { get; init; }
-    /// <summary>Positive per-session transport-send byte budget, at most MaxQueuedBytes; null keeps native
-    /// defaults.</summary>
+    /// <summary>Application session-byte ceiling, at most MaxQueuedBytes. Controls have 4 KiB extra headroom; null keeps native defaults.</summary>
     public ulong? MaxSessionQueuedBytes { get; init; }
     /// <summary>Positive runtime cap on listeners plus outbound endpoints; null keeps native defaults.</summary>
     public uint? MaxEndpoints { get; init; }
@@ -86,6 +90,13 @@ public sealed class GameOptions {
     /// <summary>Positive admission cap per IPv4 address or native-configured IPv6 prefix; null keeps native
     /// defaults.</summary>
     public uint? MaxSessionsPerIp { get; init; }
+    /// <summary>Positive new-handshake tokens per second for one source IP/prefix; null keeps native defaults.</summary>
+    public uint? HandshakeRatePerIp { get; init; }
+    /// <summary>Positive per-source handshake burst capacity; null keeps native defaults.</summary>
+    public uint? HandshakeBurstPerIp { get; init; }
+    /// <summary>IPv6 admission prefix length, 0..128. IPv4-mapped sources use their canonical IPv4 address.</summary>
+    public uint? Ipv6AdmissionPrefixBits { get; init; }
+
     /// <summary>Positive TCP connect-attempt timeout in milliseconds; null keeps native defaults.</summary>
     public ulong? ConnectTimeoutMs { get; init; }
     /// <summary>Positive cryptographic handshake/application authorization deadline in milliseconds; null keeps native
@@ -95,6 +106,10 @@ public sealed class GameOptions {
     public ulong? DnsTimeoutMs { get; init; }
     /// <summary>Positive established UDP/KCP idle timeout in milliseconds; null keeps native defaults.</summary>
     public ulong? DatagramIdleTimeoutMs { get; init; }
+    /// <summary>Complete TCP record write deadline; partial progress does not extend it. Positive milliseconds.</summary>
+    public ulong? TcpWriteTimeoutMs { get; init; }
+    /// <summary>Established TCP inactivity limit. Only complete records refresh it. Positive milliseconds.</summary>
+    public ulong? TcpIdleTimeoutMs { get; init; }
     /// <summary>Server automatic key-rotation age in milliseconds; zero disables this trigger, null retains native
     /// defaults.</summary>
     public ulong? RekeyAfterMs { get; init; }
@@ -161,6 +176,10 @@ public sealed class ServerOptions {
 
 /// <summary>Outbound routing and business-version metadata; identity/trust come from the runtime.</summary>
 public sealed class ClientOptions {
+    /// <summary>Optional numeric local IP; null uses OS binding. Explicit IP restricts DNS candidates to its family.</summary>
+    public string? BindHost { get; init; }
+    /// <summary>Local port; zero selects ephemeral. Nonzero requires BindHost.</summary>
+    public ushort BindPort { get; init; }
     /// <summary>Immutable connection transport, matching the listener; defaults to TCP.</summary>
     public Transport Transport { get; init; } = Transport.Tcp;
     /// <summary>DNS name or numeric IP without URL scheme/path or embedded port; defaults to localhost.</summary>

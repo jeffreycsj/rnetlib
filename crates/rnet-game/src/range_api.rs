@@ -2,7 +2,6 @@
 
 use crate::config::{GameClientConfig, GameHostClientConfig, GameServerConfig};
 use crate::join;
-use crate::range_state::ClientPending;
 use crate::resume::TICKET_LEN;
 use crate::runtime::GameRuntime;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -83,18 +82,7 @@ impl GameRuntime {
             &config.join_ticket,
             self.maximum_envelope_len.min(60 * 1024),
         )?;
-        let _registration = self
-            .endpoint_registration
-            .lock()
-            .expect("endpoint registration poisoned");
-        let protocol = config.protocol;
-        let endpoint = self.connect_prepared(config, payload, None)?;
-        self.range
-            .lock()
-            .expect("range state poisoned")
-            .client_endpoints
-            .insert(endpoint, ClientPending { protocol, nonce });
-        Ok(endpoint)
+        self.connect_prepared(config, payload, None, nonce)
     }
 
     /// Hostname variant of `connect` with the same authenticated version selection.
@@ -115,18 +103,7 @@ impl GameRuntime {
             &config.join_ticket,
             self.maximum_envelope_len.min(60 * 1024),
         )?;
-        let _registration = self
-            .endpoint_registration
-            .lock()
-            .expect("endpoint registration poisoned");
-        let protocol = config.protocol;
-        let endpoint = self.connect_host_prepared(config, payload, None)?;
-        self.range
-            .lock()
-            .expect("range state poisoned")
-            .client_endpoints
-            .insert(endpoint, ClientPending { protocol, nonce });
-        Ok(endpoint)
+        self.connect_host_prepared(config, payload, None, nonce)
     }
 
     /// Resumes within this runtime; the ticket pins the original selected version.
@@ -159,18 +136,7 @@ impl GameRuntime {
             ticket,
             self.maximum_envelope_len.min(60 * 1024),
         )?;
-        let _registration = self
-            .endpoint_registration
-            .lock()
-            .expect("endpoint registration poisoned");
-        let protocol = config.protocol;
-        let endpoint = self.connect_prepared(config, payload, Some(old_session))?;
-        self.range
-            .lock()
-            .expect("range state poisoned")
-            .client_endpoints
-            .insert(endpoint, ClientPending { protocol, nonce });
-        Ok(endpoint)
+        self.connect_prepared(config, payload, Some(old_session), nonce)
     }
 
     /// Hostname variant of single-runtime wire-v4 resume.
@@ -197,18 +163,7 @@ impl GameRuntime {
             ticket,
             self.maximum_envelope_len.min(60 * 1024),
         )?;
-        let _registration = self
-            .endpoint_registration
-            .lock()
-            .expect("endpoint registration poisoned");
-        let protocol = config.protocol;
-        let endpoint = self.connect_host_prepared(config, payload, Some(old_session))?;
-        self.range
-            .lock()
-            .expect("range state poisoned")
-            .client_endpoints
-            .insert(endpoint, ClientPending { protocol, nonce });
-        Ok(endpoint)
+        self.connect_host_prepared(config, payload, Some(old_session), nonce)
     }
 
     /// Returns the negotiated version for a live wire-v4 session, including pending server auth.

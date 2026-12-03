@@ -136,6 +136,22 @@ impl ClockSyncTracker {
         self.client
     }
 
+    pub(crate) fn next_deadline(
+        &self,
+        now: Instant,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Option<Instant> {
+        if !self.client {
+            return None;
+        }
+        if let Some((_, _, sent)) = self.pending {
+            return sent.checked_add(timeout);
+        }
+        self.last_sent
+            .map_or(Some(now), |sent| sent.checked_add(interval))
+    }
+
     pub(crate) fn should_probe(
         &mut self,
         now: Instant,

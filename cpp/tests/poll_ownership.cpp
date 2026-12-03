@@ -11,6 +11,7 @@ namespace {
 int fail_after = -1;
 int arm_after_export = -1;
 bool export_error = false;
+uint64_t fail_release_token = 0;
 unsigned releases[4] = {};
 unsigned released_before_throw = 0;
 bool invalid_release = false;
@@ -31,6 +32,7 @@ int32_t release(uint64_t token) {
     return RNET_E_INVALID_HANDLE;
   }
   ++releases[token];
+  if (token == fail_release_token) { last_error = "release failure"; return RNET_E_INVALID_HANDLE; }
   // Successful FFI calls overwrite thread-local detail. Wrappers must capture
   // the original failure before their cleanup calls clear it.
   last_error = "";
@@ -160,6 +162,16 @@ int main() {
   rnet::GameRuntime game;
   check_allocation_failures(transport, false);
   check_allocation_failures(game, true);
+  std::fill(releases, releases + 4, 0);
+  arm_after_export = -1;
+  fail_release_token = 1;
+  bool release_threw = false;
+  try { (void)transport.poll(3, 0); }
+  catch (const rnet::Error &) { release_threw = true; }
+  expect(release_threw, "release error must remain visible");
+  expect(releases[1] == 1 && releases[2] == 1, "failed release was retried or remaining token leaked");
+  fail_release_token = 0;
+  std::fill(releases, releases + 4, 0);
   export_error = true;
   bool caught = false;
   try {

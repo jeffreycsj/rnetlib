@@ -111,7 +111,11 @@ pub unsafe extern "C" fn rnet_game_client_resume_connect(
 
 unsafe fn parse_game_client(config: *const RnetGameClientConfig) -> Result<GameHostClientConfig> {
     let config = unsafe { crate::registry::read_config(config) }?;
-    if config.reserved != 0 || config.reserved2 != 0 || config.reserved3 != 0 {
+    if config.reserved != 0
+        || config.reserved2 != 0
+        || config.reserved3 != 0
+        || config.reserved4 != 0
+    {
         return invalid_argument("game range client reserved fields must be zero");
     }
     let host = unsafe {
@@ -123,7 +127,16 @@ unsafe fn parse_game_client(config: *const RnetGameClientConfig) -> Result<GameH
     }?;
     let join_ticket =
         unsafe { with_borrowed_slice(config.join_ticket, |bytes| Ok(bytes.to_vec())) }?;
+    let bind_addr = if config.bind_host.len == 0 {
+        if config.bind_port != 0 {
+            return invalid_argument("local bind port requires numeric bind host");
+        }
+        None
+    } else {
+        Some(unsafe { parse_address(config.bind_host, config.bind_port) }?)
+    };
     Ok(GameHostClientConfig {
+        bind_addr,
         transport: Transport::try_from(config.transport)?,
         host,
         port: config.remote_port,

@@ -72,7 +72,7 @@ fn late_duplicate_select_does_not_disconnect_a_ready_udp_client() {
         buffered_bytes: 0,
     };
     let control = session.control(SELECT);
-    runtime.range.lock().unwrap().sessions.insert(32, session);
+    runtime.range.lock().unwrap().insert_session(32, session);
     let mut event = Event::simple(EventType::GameControl);
     event.endpoint = 31;
     event.session = 32;

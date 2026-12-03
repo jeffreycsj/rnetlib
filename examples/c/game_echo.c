@@ -78,7 +78,7 @@ static int32_t flush(peer *p) {
   int32_t status = rnet_game_send(p->runtime, p->session,
                                  (rnet_slice_t){p->bytes, p->length});
   /* One attempt per iteration, followed by positive-capacity polls on both peers.
-   * Do not wait only for Writable: game-stage admission may recover during poll. */
+   * Writable is a recovery hint, not a reservation; keep polling between retries. */
   if (status == RNET_E_WOULD_BLOCK) return RNET_OK;
   demo_capture_error(&p->error, status);
   if (status == RNET_OK) p->pending = 0;

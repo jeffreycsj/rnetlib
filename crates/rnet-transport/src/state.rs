@@ -69,6 +69,8 @@ pub(crate) struct SessionRoute {
     pub(crate) target: SessionTarget,
     /// Only a completed Noise handshake plus server authorization sets this flag.
     pub(crate) established: bool,
+    /// Writable cannot precede the session-open event returned by transport polling.
+    pub(crate) opened_observed: bool,
     /// Server authorization capability consumed exactly once by auth_decide, cleared on open.
     pub(crate) auth_decision: Option<oneshot::Sender<bool>>,
     /// Server-only bounded transition queue; absent on clients that must follow peer policy.
@@ -77,6 +79,10 @@ pub(crate) struct SessionRoute {
     pub(crate) allows_game_controls: bool,
     /// Shared per-session reservation owner, retained by queued work even after route removal.
     pub(crate) queued_bytes: Arc<ByteBudget>,
+    /// Sticky single-worker cancellation wakes an accepted TCP socket even during a write.
+    pub(crate) closed: Arc<tokio::sync::Notify>,
+    /// Committed mode retained by resume credentials after this route is removed.
+    pub(crate) security: crate::SessionSecurityState,
 }
 
 pub(crate) struct Outbound {
@@ -84,6 +90,8 @@ pub(crate) struct Outbound {
     pub(crate) bytes: Bytes,
     /// Selects business-mode protection versus always-protected internal game controls.
     pub(crate) kind: OutboundKind,
+    /// Admission-time confidentiality floor, retained across later mode downgrades.
+    pub(crate) require_encryption: bool,
     /// Local admission timestamp, refreshed by successful Latest replacement for queue telemetry.
     pub(crate) queued_at: Instant,
     /// Dropping an outbound message releases its runtime and session reservations together.
@@ -123,6 +131,7 @@ impl Outbound {
         Self {
             bytes,
             kind: OutboundKind::Data,
+            require_encryption: false,
             queued_at: Instant::now(),
             _reservations: Vec::new(),
             latest_slot: None,
@@ -153,11 +162,20 @@ impl Outbound {
     ) -> Result<Self> {
         let size = bytes.len();
         // The first reservation is automatically rolled back if the second one fails.
-        let runtime_reservation = runtime.reserve(size)?;
-        let session_reservation = session.reserve(size)?;
+        let (runtime_extra, session_extra) = if kind == OutboundKind::GameControl {
+            (
+                crate::outbound_queue::CONTROL_RUNTIME_BYTES,
+                crate::outbound_queue::CONTROL_SESSION_BYTES,
+            )
+        } else {
+            (0, 0)
+        };
+        let runtime_reservation = runtime.reserve_with_headroom(size, runtime_extra)?;
+        let session_reservation = session.reserve_with_headroom(size, session_extra)?;
         Ok(Self {
             bytes,
             kind,
+            require_encryption: false,
             queued_at: Instant::now(),
             _reservations: vec![runtime_reservation, session_reservation],
             latest_slot: None,
@@ -168,6 +186,7 @@ impl Outbound {
         Self {
             bytes: Bytes::new(),
             kind: OutboundKind::Data,
+            require_encryption: false,
             queued_at: Instant::now(),
             _reservations: Vec::new(),
             latest_slot: Some(slot),
@@ -180,6 +199,23 @@ impl Outbound {
             return slot.take();
         }
         Some(self)
+    }
+
+    /// Admission executes under the latest-slot lock, before ending replaceability or
+    /// consuming a Noise nonce. A rejected KCP send leaves the same slot and budget intact.
+    pub(crate) fn try_resolve_latest(
+        &mut self,
+        admit: impl FnOnce(&Outbound) -> Result<()>,
+    ) -> Result<bool> {
+        if let Some(slot) = &self.latest_slot {
+            let Some(outbound) = slot.take_if(admit)? else {
+                return Ok(false);
+            };
+            *self = outbound;
+        } else {
+            admit(self)?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn replace_bytes(&mut self, bytes: Bytes) -> Result<()> {
@@ -225,6 +261,10 @@ impl ByteReservation {
 }
 
 impl ByteBudget {
+    pub(crate) fn available(&self) -> usize {
+        self.limit.saturating_sub(self.used.load(Ordering::Acquire))
+    }
+
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
@@ -234,6 +274,17 @@ impl ByteBudget {
     }
 
     fn reserve(self: &Arc<Self>, bytes: usize) -> Result<ByteReservation> {
+        self.reserve_with_headroom(bytes, 0)
+    }
+
+    // Internal controls have fixed extra headroom. Both lanes share accounting so metrics,
+    // shutdown and RAII still include every retained byte; data cannot consume the reserve.
+    fn reserve_with_headroom(
+        self: &Arc<Self>,
+        bytes: usize,
+        extra: usize,
+    ) -> Result<ByteReservation> {
+        let limit = self.limit.saturating_add(extra);
         let mut current = self.used.load(Ordering::Relaxed);
         loop {
             let Some(next) = current.checked_add(bytes) else {
@@ -242,7 +293,7 @@ impl ByteBudget {
                     "send byte budget overflow",
                 ));
             };
-            if next > self.limit {
+            if next > limit {
                 return Err(RnetError::new(
                     ErrorCode::WouldBlock,
                     "send byte budget exhausted",
@@ -284,15 +335,15 @@ impl Drop for ByteReservation {
 
 #[derive(Clone)]
 pub(crate) enum SessionTarget {
-    Tcp(mpsc::Sender<Outbound>),
+    Tcp(crate::outbound_queue::Sender<Outbound>),
     Udp {
-        sender: mpsc::Sender<(SocketAddr, Outbound)>,
+        sender: crate::outbound_queue::Sender<(SocketAddr, Outbound)>,
         peer: SocketAddr,
         max_frame_len: usize,
         cleanup: Option<mpsc::UnboundedSender<DatagramCleanup>>,
     },
     Kcp {
-        sender: mpsc::Sender<(SocketAddr, Outbound)>,
+        sender: crate::outbound_queue::Sender<(SocketAddr, Outbound)>,
         peer: SocketAddr,
         cleanup: Option<mpsc::UnboundedSender<DatagramCleanup>>,
     },
@@ -334,9 +385,14 @@ pub(crate) struct Shared {
     pub(crate) send_budget: Arc<ByteBudget>,
     pub(crate) latest: crate::latest::LatestRegistry,
     pub(crate) stopped_event_emitted: Mutex<bool>,
+    pub(crate) writable: Mutex<crate::writable::Waiters>,
 }
 
-pub(crate) fn mark_session_established(shared: &Arc<Shared>, session: Handle) -> Result<()> {
+pub(crate) fn mark_session_established(
+    shared: &Arc<Shared>,
+    session: Handle,
+    mode: rnet_protocol::control::SecurityMode,
+) -> Result<()> {
     let mut sessions = shared.sessions.lock().expect("session table poisoned");
     let route = sessions
         .get_mut(session)
@@ -345,6 +401,7 @@ pub(crate) fn mark_session_established(shared: &Arc<Shared>, session: Handle) ->
         route.established = true;
         shared.metrics.release_pending_handshake();
     }
+    route.security.commit(mode, false);
     route.auth_decision = None;
     Ok(())
 }
@@ -372,7 +429,16 @@ pub(crate) fn insert_session_route(shared: &Arc<Shared>, route: SessionRoute) ->
     Ok(handle)
 }
 
-pub(crate) fn release_pending_session(shared: &Arc<Shared>, route: &SessionRoute) {
+/// All route-removal paths converge here, including explicit close and endpoint shutdown.
+/// Retained ticket observations must settle even when no close event can be delivered.
+pub(crate) fn release_session_route(shared: &Arc<Shared>, session: Handle, route: &SessionRoute) {
+    shared
+        .writable
+        .lock()
+        .expect("writable state poisoned")
+        .forget(session);
+    route.security.close();
+    route.closed.notify_one();
     if !route.established {
         shared.metrics.release_pending_handshake();
     }
@@ -468,15 +534,16 @@ pub(crate) fn publish_lifecycle(shared: &Arc<Shared>, event: Event) {
 /// Queue saturation terminates only the offending session; a priority close notification makes
 /// the overload explicit to the consumer and prevents one slow consumer from freezing peers.
 pub(crate) fn try_push_session_event(shared: &Arc<Shared>, event: Event) -> Result<()> {
-    if shared.events.try_push(event.clone()).is_ok() {
+    let (endpoint, session) = (event.endpoint, event.session);
+    if shared.events.try_push(event).is_ok() {
         return Ok(());
     }
     shared
         .metrics
         .events_dropped
         .fetch_add(1, Ordering::Relaxed);
-    if event.session != 0 {
-        remove_session(shared, event.endpoint, event.session);
+    if session != 0 {
+        remove_session(shared, endpoint, session);
     }
     Err(RnetError::new(
         ErrorCode::WouldBlock,
@@ -484,7 +551,7 @@ pub(crate) fn try_push_session_event(shared: &Arc<Shared>, event: Event) -> Resu
     ))
 }
 
-pub(crate) async fn push_tcp_event(shared: &Arc<Shared>, event: Event) {
+pub(crate) async fn push_tcp_event(shared: &Arc<Shared>, mut event: Event) {
     loop {
         if matches!(
             event.event_type,
@@ -493,8 +560,9 @@ pub(crate) async fn push_tcp_event(shared: &Arc<Shared>, event: Event) {
         {
             return;
         }
-        if shared.events.try_push(event.clone()).is_ok() {
-            return;
+        match shared.events.try_push_owned(event) {
+            Ok(()) => return,
+            Err(returned) => event = returned,
         }
         if shared.state.load() != Lifecycle::Running {
             shared
@@ -507,37 +575,9 @@ pub(crate) async fn push_tcp_event(shared: &Arc<Shared>, event: Event) {
     }
 }
 
-pub(crate) fn session_event(event_type: EventType, endpoint: Handle, session: Handle) -> Event {
-    let mut event = Event::simple(event_type);
-    event.endpoint = endpoint;
-    event.session = session;
-    event
-}
-
-pub(crate) fn message_event_with_integrity(
-    endpoint: Handle,
-    session: Handle,
-    frame: rnet_protocol::Frame,
-    integrity_verified: bool,
-) -> Event {
-    Event {
-        event_type: EventType::Message,
-        transport: None,
-        endpoint,
-        session,
-        correlation_id: frame.header.correlation_id,
-        status: ErrorCode::Ok,
-        data: frame.body.to_vec(),
-        integrity_verified,
-        queued_at: Instant::now(),
-    }
-}
-
-pub(crate) fn game_control_event(endpoint: Handle, session: Handle, data: Vec<u8>) -> Event {
-    let mut event = session_event(EventType::GameControl, endpoint, session);
-    event.data = data;
-    event
-}
+pub(crate) use crate::state_events::{
+    game_control_event, message_event_with_integrity, session_event,
+};
 
 pub(crate) fn push_endpoint_error(
     shared: &Arc<Shared>,

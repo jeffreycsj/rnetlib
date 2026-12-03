@@ -2,6 +2,7 @@
 
 use crate::adaptive_tcp::{decrypt_protected, read_wire, write_protected};
 use crate::state::{SecurityCommand, SessionTarget};
+use crate::tcp_io::TcpIo;
 use crate::{NetworkRuntime, RuntimeConfig, SecurityChange, SecurityMode};
 use rnet_core::{ErrorCode, EventType};
 use rnet_protocol::control::{
@@ -26,7 +27,7 @@ fn handshakes() -> (InitiatorHandshake, ResponderHandshake) {
     (client, server)
 }
 
-async fn read(stream: &mut TcpStream) -> Record {
+async fn read(stream: &mut TcpIo) -> Record {
     tokio::time::timeout(Duration::from_secs(2), read_wire(stream, 4096))
         .await
         .expect("security response timed out")
@@ -34,7 +35,7 @@ async fn read(stream: &mut TcpStream) -> Record {
 }
 
 async fn reply(
-    stream: &mut TcpStream,
+    stream: &mut TcpIo,
     transport: &mut SecureTransport,
     controller: &mut SecurityController,
     record: Record,
@@ -85,16 +86,21 @@ fn tcp_queued_command(first: First, complete: bool) {
     let runtime = NetworkRuntime::new(config).unwrap();
     runtime.runtime.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         peer.set_nodelay(true).unwrap();
+        let mut peer = TcpIo {
+            socket: peer,
+            closed: Arc::new(tokio::sync::Notify::new()),
+            write_timeout: Duration::from_secs(2),
+        };
         let (server_socket, _) = listener.accept().await.unwrap();
         server_socket.set_nodelay(true).unwrap();
         let (client, server) = handshakes();
         let (finish, mut peer_crypto) = client.finish(&[]).unwrap();
         let (_, _, server_crypto) = server.finish(&finish).unwrap();
-        let (out_tx, out_rx) = mpsc::channel(4);
+        let (out_tx, out_rx) = crate::outbound_queue::channel(4);
         let (commands, commands_rx) = mpsc::channel(1);
         let session = runtime.insert_session(77, SessionTarget::Tcp(out_tx));
         runtime
@@ -111,7 +117,7 @@ fn tcp_queued_command(first: First, complete: bool) {
                 Arc::clone(&runtime.shared),
                 77,
                 session,
-                server_socket,
+                TcpIo::new(server_socket, &runtime.shared, session).unwrap(),
                 out_rx,
                 Some(commands_rx),
                 server_crypto,
@@ -185,6 +191,20 @@ fn tcp_queued_command(first: First, complete: bool) {
         reply(&mut peer, &mut peer_crypto, &mut controller, commit).await;
         assert_eq!(controller.epoch(), 3);
         assert_eq!(controller.mode(), SecurityMode::Plaintext);
+        // Peer ACK submission is not local commitment: wait for the sender's barrier.
+        // Admission before it completes conservatively preserves encryption.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while runtime
+                .session_security_state(session)
+                .unwrap()
+                .settled_mode()
+                != Some(SecurityMode::Plaintext)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server did not commit the mode barrier");
         runtime.send(session, b"after both barriers").unwrap();
         let data = read(&mut peer).await;
         assert_eq!(data.kind, RecordKind::PlainData);
@@ -367,4 +387,156 @@ fn datagram_retains_commands_during_manual_and_automatic_barriers() {
             });
         }
     }
+}
+
+#[test]
+fn slow_tcp_receiver_expires_a_blocked_record_and_releases_queued_bytes() {
+    blocked_tcp_record(false);
+}
+
+#[test]
+fn explicit_close_cancels_a_blocked_tcp_record_before_its_write_timeout() {
+    blocked_tcp_record(true);
+}
+
+fn blocked_tcp_record(close_requested: bool) {
+    let runtime = NetworkRuntime::new(RuntimeConfig {
+        worker_threads: 1,
+        tcp_write_timeout: if close_requested {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_millis(40)
+        },
+        tcp_idle_timeout: Duration::from_secs(2),
+        ..RuntimeConfig::production()
+    })
+    .unwrap();
+    runtime.runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        socket2::SockRef::from(&peer)
+            .set_recv_buffer_size(1024)
+            .unwrap();
+        let (server_socket, _) = listener.accept().await.unwrap();
+        socket2::SockRef::from(&server_socket)
+            .set_send_buffer_size(1024)
+            .unwrap();
+        let (client, server) = handshakes();
+        let (finish, _peer_crypto) = client.finish(&[]).unwrap();
+        let (_, _, server_crypto) = server.finish(&finish).unwrap();
+        let (out_tx, out_rx) = crate::outbound_queue::channel(256);
+        let session = runtime.insert_session(77, SessionTarget::Tcp(out_tx));
+        let task = runtime
+            .runtime
+            .spawn(crate::adaptive_tcp_session::run_adaptive_session(
+                Arc::clone(&runtime.shared),
+                77,
+                session,
+                TcpIo::new(server_socket, &runtime.shared, session).unwrap(),
+                out_rx,
+                None,
+                server_crypto,
+                SecurityController::new(Role::Client, SecurityMode::Encrypted, 1),
+            ));
+        let payload = vec![1; 60_000];
+        let mut admitted = 0;
+        for _ in 0..256 {
+            match runtime.send(session, &payload) {
+                Ok(()) => admitted += 1,
+                Err(error) => {
+                    assert_eq!(error.code(), ErrorCode::WouldBlock);
+                    break;
+                }
+            }
+        }
+        assert!(admitted > 8, "fixture must exceed the kernel send window");
+        if close_requested {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                runtime.metrics_snapshot().queued_send_bytes > 0,
+                "fixture must still be backpressured"
+            );
+            runtime
+                .close_session(session, ErrorCode::Cancelled)
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("TCP write never timed out")
+            .unwrap();
+        let events = runtime.poll_events(64, Duration::ZERO);
+        let close = events
+            .iter()
+            .find(|e| e.event_type == EventType::SessionClosed)
+            .expect("close");
+        if close_requested {
+            assert_eq!(close.status, ErrorCode::Cancelled);
+        } else {
+            assert_eq!(close.status, ErrorCode::Timeout);
+            assert!(String::from_utf8_lossy(&close.data).contains("phase=tcp_write"));
+        }
+        assert_eq!(runtime.metrics_snapshot().queued_send_bytes, 0);
+        drop(peer);
+    });
+    runtime.stop(Duration::ZERO).unwrap();
+}
+
+#[test]
+fn tcp_partial_record_drips_do_not_extend_idle_deadline() {
+    let runtime = NetworkRuntime::new(RuntimeConfig {
+        worker_threads: 1,
+        tcp_idle_timeout: Duration::from_millis(60),
+        ..RuntimeConfig::production()
+    })
+    .unwrap();
+    runtime.runtime.block_on(async {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let (client, server) = handshakes();
+        let (finish, _) = client.finish(&[]).unwrap();
+        let (_, _, crypto) = server.finish(&finish).unwrap();
+        let (tx, rx) = crate::outbound_queue::channel(8);
+        let session = runtime.insert_session(77, SessionTarget::Tcp(tx));
+        let task = runtime
+            .runtime
+            .spawn(crate::adaptive_tcp_session::run_adaptive_session(
+                Arc::clone(&runtime.shared),
+                77,
+                session,
+                TcpIo::new(socket, &runtime.shared, session).unwrap(),
+                rx,
+                None,
+                crypto,
+                SecurityController::new(Role::Client, SecurityMode::Encrypted, 1),
+            ));
+        // A valid length prefix with an incomplete body must not refresh liveness.
+        peer.write_all(&1000u32.to_be_bytes()).await.unwrap();
+        let drips = runtime.runtime.spawn(async move {
+            for _ in 0..20 {
+                if peer.write_all(&[0]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_millis(180), task)
+            .await
+            .expect("partial record kept idle session alive")
+            .unwrap();
+        drips.abort();
+        let _ = drips.await;
+        let closed = runtime
+            .poll_events(32, Duration::ZERO)
+            .into_iter()
+            .find(|e| e.event_type == EventType::SessionClosed)
+            .expect("idle close event");
+        assert_eq!(closed.status, ErrorCode::Timeout);
+        assert!(String::from_utf8_lossy(&closed.data).contains("tcp_idle"));
+    });
 }

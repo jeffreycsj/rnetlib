@@ -71,7 +71,19 @@ impl GameRuntime {
                         exact,
                         now,
                     )
-                    .map(|claim| (version, claim))
+                    .and_then(|claim| {
+                        if state.inflight_server.contains_key(&claim.old_session) {
+                            return Err(protocol_error(
+                                "prior session already has a resume candidate",
+                            ));
+                        }
+                        // Reserve at consumption, before application authorization can
+                        // race another ticket issuance or a later SessionOpened event.
+                        state
+                            .inflight_server
+                            .insert(claim.old_session, event.session);
+                        Ok((version, claim))
+                    })
             });
             match result {
                 Ok((version, claim)) => (version, Some(claim)),
@@ -92,8 +104,7 @@ impl GameRuntime {
         self.range
             .lock()
             .expect("range state poisoned")
-            .sessions
-            .insert(
+            .insert_session(
                 event.session,
                 RangeSession {
                     endpoint: event.endpoint,
@@ -165,14 +176,20 @@ impl GameRuntime {
                         "duplicate v4 session open",
                     ));
                 }
-                state.phase = Phase::ServerAwaitAck;
+                state.phase = if server_resume {
+                    Phase::ServerAwaitSecurity
+                } else {
+                    Phase::ServerAwaitAck
+                };
                 state.old_session = old_session;
                 state.server_resume = server_resume;
                 state.deadline = now + NEGOTIATION_TIMEOUT;
                 state.next_retry = now + RETRY_INTERVAL;
-                Some(state.control(SELECT))
+                let control = (!server_resume).then(|| state.control(SELECT));
+                range.refresh_deadline(session);
+                control
             } else if let Some(pending) = range.client_endpoints.remove(&endpoint) {
-                range.sessions.insert(
+                range.insert_session(
                     session,
                     RangeSession {
                         endpoint,
@@ -258,6 +275,7 @@ impl GameRuntime {
                 state.phase = Phase::ClientAwaitReady;
                 state.next_retry = now + RETRY_INTERVAL;
                 let control = state.control(ACK);
+                range.refresh_deadline(event.session);
                 drop(range);
                 if let Err(error) = self.send_range_control(event.session, &control) {
                     if error.code() != ErrorCode::WouldBlock {
@@ -345,10 +363,14 @@ impl GameRuntime {
             let old = old_session
                 .ok_or_else(|| protocol_error("resumed server session has no prior handle"))?;
             let mut resume = self.resume.lock().expect("resume state poisoned");
-            if resume.revoked_inflight.remove(&old)
+            if resume.revoked_inflight.contains(&old)
                 || resume.inflight_server.get(&old) != Some(&session)
             {
-                resume.inflight_server.remove(&old);
+                // A stale candidate cannot erase another candidate's reservation.
+                if resume.inflight_server.get(&old) == Some(&session) {
+                    resume.inflight_server.remove(&old);
+                    resume.revoked_inflight.remove(&old);
+                }
                 drop(resume);
                 let _ = self.network.close_session(session, ErrorCode::Cancelled);
                 self.forget_ready_session(session);
@@ -356,6 +378,9 @@ impl GameRuntime {
             }
             // The revocation check and publication share the resume lock.
             self.admission.publish(session);
+            resume.pending_server.remove(&session);
+            resume.tickets.revoke_session(old);
+            resume.server_sessions.remove(&old);
             resume.inflight_server.remove(&old);
             self.resume_metrics
                 .sessions_resumed
@@ -363,6 +388,17 @@ impl GameRuntime {
         } else {
             self.admission.publish(session);
         }
+        // Starting timers at transport-open can spend the first clock sample on
+        // an unready peer and time out a still-valid negotiation. Both roles only
+        // start game liveness once their local READY barrier has committed.
+        let server = self
+            .range
+            .lock()
+            .expect("range state poisoned")
+            .server_endpoints
+            .contains_key(&endpoint);
+        self.track_session(session);
+        self.track_clock_session(session, !server);
         if let Some(old) = old_session {
             // Version negotiation is now complete. Invalidate the previous route immediately
             // before returning its replacement event; failed negotiation never reaches here.
@@ -389,6 +425,7 @@ impl GameRuntime {
 
     /// Retry controls independently of user-visible events so hidden controls cannot starve it.
     pub(crate) fn drive_range_negotiation(&self) {
+        self.drive_resume_security();
         let now = Instant::now();
         let (retries, expired) = self
             .range

@@ -8,7 +8,7 @@ fn negotiating_runtime(max_messages: usize, max_bytes: usize) -> GameRuntime {
     let runtime = GameRuntime::new(GameRuntimeConfig::default()).unwrap();
     let mut range = RangeRuntimeState::with_buffer_limits(max_messages, max_bytes);
     let now = Instant::now();
-    range.sessions.insert(
+    range.insert_session(
         2,
         RangeSession {
             endpoint: 1,

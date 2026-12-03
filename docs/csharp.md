@@ -137,3 +137,14 @@ Close 不在内部无限 poll/retry。调用方应设置有界重试策略，保
 保留 `using` / Dispose 作为兜底。若需要保留对象重试 Close，应在离开 using 作用域前处理异常；一旦进入 Dispose，便不再承诺显式重试。纯托管 API 会自动释放事件/指标 token，原生 outstanding-buffer 失败回归仅通过测试侧真实 ABI 留存 token 构造，不要求业务自行管理 SDK 内部 buffer。
 
 [CheckedCloseTests](../csharp/RNet.Smoke/CheckedCloseTests.cs) 覆盖真实 destroy 连续失败、释放 token 后重试、原生句柄失效、在途调用、关闭/回调并发，以及旧 Dispose 的延迟释放。现有所有三传输 Smoke/Quickstart 回归继续执行。
+
+## 场景默认值和准入参数
+
+`GameProfiles.Defaults(GameProfile.Realtime / ReliableRealtime / Session)` 返回
+UDP/KCP/TCP 与默认开启加密的配置值；不会自动连接或改变已建立会话。
+将结果填入 `ServerOptions.Transport` / `InitialEncryption` 或 `ClientOptions.Transport`。
+`GameOptions.HandshakeRatePerIp`、`HandshakeBurstPerIp` 和 `Ipv6AdmissionPrefixBits`
+分别设置每来源握手令牌补充速率、突发额度及 IPv6 前缀；null 保留 native 默认值。
+IPv4-mapped 来源按真实 IPv4 地址独立计数。数值验证沿用同一份 C ABI。
+
+Prometheus 延迟指标使用秒单位的 `_seconds`，typed snapshot 的 `*Us` 字段仍是微秒。

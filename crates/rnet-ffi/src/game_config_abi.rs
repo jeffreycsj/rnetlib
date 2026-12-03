@@ -44,6 +44,12 @@ pub struct RnetGameConfig {
     /// The callback may query metrics but must not stop or destroy a runtime.
     /// Optional async logger descriptor, copied at creation; userdata lives until destroy returns.
     pub logger: *const RnetLogger,
+    /// Resume ticket TTL in milliseconds; zero selects 30000, otherwise 1..300000.
+    pub resume_ticket_ttl_ms: u64,
+    /// Outstanding single-runtime resume ticket cap; zero selects 65536.
+    pub max_resume_tickets: u64,
+    /// NULL selects defaults; otherwise complete initialized thresholds copied at creation.
+    pub quality_policy: *const crate::game_policy::RnetGameQualityPolicy,
 }
 
 impl Default for RnetGameConfig {
@@ -65,6 +71,9 @@ impl Default for RnetGameConfig {
             scheduled_max_queued_messages: 0,
             scheduled_flush_batch: 0,
             logger: std::ptr::null(),
+            resume_ticket_ttl_ms: 0,
+            max_resume_tickets: 0,
+            quality_policy: std::ptr::null(),
         }
     }
 }
@@ -131,4 +140,11 @@ pub struct RnetGameClientConfig {
     pub build_id: u64,
     /// Authenticated application-defined capability bits; zero none, not library feature grants.
     pub capabilities: u64,
+    /// Optional numeric local IP. Empty requires bind_port=0 and lets the OS choose.
+    /// An explicit bind is preserved and DNS candidates are restricted to its IP family.
+    pub bind_host: RnetSlice,
+    /// Local port; zero requests an ephemeral port. Requires nonempty bind_host if nonzero.
+    pub bind_port: u16,
+    /// Reserved; must be zero.
+    pub reserved4: u16,
 }

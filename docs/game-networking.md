@@ -61,7 +61,9 @@ The normal flow is:
 
 The dispatch sketch below omits application retry storage and fails fast on send errors.
 Use the executable example linked below for bounded `WouldBlock` handling; `Writable`
-only signals transport capacity and is not the sole trigger for retrying game-stage admission.
+now covers staging and transport recovery. It is coalesced and reserves no capacity: retry may
+still return `WouldBlock`. Keep polling with positive capacity; zero-capacity calls retain hints
+in the bounded public backlog. Ordinary and latest queues can each report recovery.
 
 ```rust
 loop {
@@ -414,7 +416,7 @@ The complete live-session test in [game_runtime.rs](../crates/rnet-game/tests/ga
 
 ## C, C++11, and Go basic game APIs
 
-The `rnet_game_*` C functions use separate game runtime handles; do not pass them to `rnet_runtime_*` transport functions. Check `rnet_abi_version() == RNET_ABI_VERSION` before using the ABI; the current discriminator is 4 and older layouts are not supported. Use `rnet_game_config_init`, then `rnet_game_runtime_create` with optional `rnet_client_security_t` for a pinned client identity. A server uses `rnet_game_server_listen` with `rnet_game_server_config_t`: transport, protocol ID, min/max versions, key, and initial encryption. A client uses `rnet_game_client_connect` with `rnet_game_client_config_t`: transport, hostname/IP, protocol ID, min/max versions, and opaque join ticket; it does not choose encryption. Equal bounds require an exact version; `rnet_game_selected_protocol_version` returns the server-selected version. After `RNET_GAME_AUTH_REQUEST`, the server calls `rnet_game_auth_decide`; only game-ready handles may send using `rnet_game_send(runtime, session, payload)`. Poll with `rnet_game_poll_events`, and release both nonzero event buffer tokens with `rnet_game_buffer_release` before destroying the runtime. Credential buffers are erased by the C layer when released; application-side copies remain the application's responsibility. For same-runtime reconnection, a ready server session calls `rnet_game_issue_resume_ticket`, the client receives `RNET_GAME_RESUME_TICKET`, then calls `rnet_game_client_resume_connect` with its old local handle. The server must authorize `RNET_GAME_RESUME_REQUEST` again; after negotiation each side receives `RNET_GAME_SESSION_RESUMED` with its own old handle in `related_session`.
+The `rnet_game_*` C functions use separate game runtime handles; do not pass them to `rnet_runtime_*` transport functions. Check `rnet_abi_version() == RNET_ABI_VERSION` before using the ABI; the current discriminator is 5 and older layouts are not supported. Use `rnet_game_config_init`, then `rnet_game_runtime_create` with optional `rnet_client_security_t` for a pinned client identity. A server uses `rnet_game_server_listen` with `rnet_game_server_config_t`: transport, protocol ID, min/max versions, key, and initial encryption. A client uses `rnet_game_client_connect` with `rnet_game_client_config_t`: transport, hostname/IP, protocol ID, min/max versions, and opaque join ticket; it does not choose encryption. Equal bounds require an exact version; `rnet_game_selected_protocol_version` returns the server-selected version. After `RNET_GAME_AUTH_REQUEST`, the server calls `rnet_game_auth_decide`; only game-ready handles may send using `rnet_game_send(runtime, session, payload)`. Poll with `rnet_game_poll_events`, and release both nonzero event buffer tokens with `rnet_game_buffer_release` before destroying the runtime. Credential buffers are erased by the C layer when released; application-side copies remain the application's responsibility. For same-runtime reconnection, a ready server session calls `rnet_game_issue_resume_ticket`, the client receives `RNET_GAME_RESUME_TICKET`, then calls `rnet_game_client_resume_connect` with its old local handle. The server must authorize `RNET_GAME_RESUME_REQUEST` again; after negotiation each side receives `RNET_GAME_SESSION_RESUMED` with its own old handle in `related_session`.
 
 C++11 users can include `rnet.hpp` and construct `rnet::GameRuntime` with a client key and pinned server key, then call `listen`, `connect`, `auth_decide`, `send`, and `poll`. [`game_echo_smoke.cpp`](../examples/cpp/game_echo_smoke.cpp) is a runnable TCP example; the same methods work for UDP and KCP by changing only `GameServerOptions.transport` and `GameClientOptions.transport`. Both configs use the `GameProtocol` fields `id`, `min_version`, and `max_version`, including `connect_resume`; `selected_protocol_version` exposes the result. See [`game_range_smoke.cpp`](../examples/cpp/game_range_smoke.cpp) for unequal bounds. `GameRuntime::poll` copies event bytes into owned vectors and releases native tokens even if a C++ allocation throws.
 
@@ -427,3 +429,87 @@ For advanced sends, C uses `rnet_game_send_ex` plus `rnet_game_poll_events`; C++
 ## Current production limits
 
 Current KCP connections negotiate a fresh random conversation during stateless cookie preflight, so delayed packets from a previous connection at the same address cannot enter a new engine. The pinned KCP dependency is compiled with wrapping arithmetic only for that package, matching KCP's modulo-2^32 serial semantics in debug, test and release builds; RNet itself keeps overflow checks. Boundary and stale-conversation regressions are included. The legacy fixed-conversation secure KCP implementation and its constructors have been removed; use transport-neutral `listen`/`connect`. Historical short AddressSanitizer campaigns and Miri results are recorded in the [qualification record](game-production-qualification.md), not a certification of the current tree. They do not replace renewed release gates, long fuzzing, target-environment weak-network soak, or independent Noise/KCP review.
+
+## Single-message admission limits
+
+`max_body_len` is a configuration ceiling, not a promise of 1 MiB encrypted messages.
+The current SDK does not fragment Noise records: every send entry point enforces the
+smaller of configuration, transport and encrypted-record limits before accepting work.
+TCP/KCP transport payloads are at most **65,494 bytes**; the game envelope consumes a
+further 12 bytes (TCP/KCP application payload at most **65,482 bytes**). UDP also
+subtracts its datagram/envelope overhead, and small KCP MTUs can lower the limit further.
+Oversize sends return `MessageTooLarge` synchronously and leave the connection usable.
+The same bound applies in plaintext mode so a later security transition cannot make
+an admitted oversized message fail encryption. Split larger application objects in
+the caller's protocol until a separately specified fragment/reassembly contract exists.
+
+
+### Queue confidentiality and recovery barriers
+
+Changing a ready server session to plaintext affects newly admitted messages after the
+local security barrier commits. Messages admitted while encrypted (including scheduled
+and LatestOnly staging) keep their confidentiality through that downgrade. The receiver
+accepts authenticated protected backlog in plaintext mode; encrypted mode still rejects
+PlainData. Messages admitted while a mode command is pending conservatively stay protected.
+The application does not supply an encryption flag on send.
+
+A single-runtime resume credential retains the old session's live policy observation,
+including changes made after ticket issuance. A replacement waits for pending old policy
+commands and its own required transition before SELECT/READY. While a ticket has been
+claimed, new `set_encryption` requests on the old session return WouldBlock; the old
+connection can still send and receive until replacement readiness. Setup-time security
+changes are internal, just like the initial handshake mode; public SecurityChanged events
+only describe already-ready sessions. Neither a ticket nor this policy survives a runtime
+restart. Explicit game close/kick still revokes the credential.
+
+TCP record writes have a fixed `tcp_write_timeout` (default 5 seconds), including handshake
+and security-control writes. Partial progress does not renew it; timeout closes the stream
+because retrying a partial record would corrupt framing/Noise state. Local close also wakes
+blocked reads/writes. Established TCP inactivity is bounded by `tcp_idle_timeout` (default
+120 seconds); only accepted complete records and successful record writes refresh activity.
+Partial-byte drips do not. These are independent of game heartbeat deadlines and transport
+handshake deadlines. The C/C++ configuration uses `tcp_write_timeout_ms` /
+`tcp_idle_timeout_ms`, Go uses `TCPWriteTimeout` / `TCPIdleTimeout`, and C# uses
+`TcpWriteTimeoutMs` / `TcpIdleTimeoutMs`. All must be positive.
+
+### Custom trust and runtime tuning
+
+Rust/C/C++11/Go/C# support a custom server identity verifier as an alternative to a
+single exact pin. C++ passes `rnet::ServerVerifier` to the config/key constructor;
+Go sets `ClientSecurity.VerifyServer`; C# uses `verifyServer:` on `GameRuntime`.
+These callbacks receive copied 32-byte public keys in managed wrappers, can run
+concurrently on I/O workers, and must return promptly. Reject unknown identities;
+Go panics and C++/C# exceptions reject the handshake. Do not wait for game events or
+stop/close/destroy from a callback. Callback state survives until successful native
+teardown; explicit checked Close remains the recommended cleanup path.
+
+The current game config also exposes resume ticket TTL/cap and quality thresholds.
+C/C++ initialize `rnet_game_quality_policy_t` with `rnet_game_quality_policy_init`
+and assign its address to `config.quality_policy` for construction (it is copied).
+Go uses `DefaultGameQualityPolicy()` and `GameConfig.QualityPolicy`; C# uses
+`GameOptions.QualityPolicy = new GameQualityPolicy { ... }`. Threshold durations are
+microseconds; loss ratios are per-mille. Zero thresholds are exact values, not
+fallbacks. Null policy selects defaults. Resume TTL 0 selects 30 seconds; explicit
+TTL must be 1..300000 ms; ticket cap 0 selects 65536. Recovery remains single-runtime.
+
+Clients can set optional numeric local bind IP/port (`bind_host`/`bind_port`, Go/C#
+`BindHost`/`BindPort`). Hostnames still work for the remote address; explicit binding
+restricts DNS candidates to its IP family. Empty local host requires port zero.
+Rust hostname configs use `bind_addr: Option<SocketAddr>` with the same behavior.
+
+All language game facades expose ordinary-priority flushing (`flush_scheduled` /
+`FlushScheduled`) and cumulative/window latency snapshots (`latency_metrics` /
+`LatencyMetrics`, Go also `DrainLatencyMetrics`, C `rnet_game_latency_snapshot`).
+Flushing reports local transport admissions, not peer delivery, and never replaces
+continued positive-capacity polling. Window drains do not clear lifetime totals.
+Histograms measure their named transport/logging stage, not end-to-end gameplay RTT;
+check sample counts before reading P95/P99.
+
+These layout additions require native library and SDK to be rebuilt together.
+The sole supported local ABI discriminator is 5; game wire remains RGV4/RGR4 and
+business min/max negotiation is independent. No legacy SDK fallback is installed.
+
+Heartbeat settings are local, not negotiated. Keep peer policies compatible: inbound
+probe replies are rate-limited to one per max(1 ms, local interval / 4). A peer's
+ACK timeout must leave room for that spacing and network/game-loop delay. Retries
+remain bounded and do not move the first outstanding probe's timeout deadline.

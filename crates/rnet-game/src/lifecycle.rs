@@ -62,6 +62,14 @@ impl GameRuntime {
             .lock()
             .expect("clock table poisoned")
             .clear();
+        self.clock_due
+            .lock()
+            .expect("clock timers poisoned")
+            .clear();
+        self.heartbeat_due
+            .lock()
+            .expect("heartbeat timers poisoned")
+            .clear();
         self.admission.clear();
         self.udp_sessions
             .lock()

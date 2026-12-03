@@ -8,6 +8,7 @@ use crate::event::{QualityBasis, QualityGrade};
 use crate::quality::QualityChangeGate;
 use bytes::Bytes;
 use rnet_core::{ErrorCode, Result, RnetError};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const HEARTBEAT_LEN: usize = 9;
@@ -60,15 +61,16 @@ pub(crate) struct QualitySample {
     pub samples: u64,
 }
 
-/// Tracks exactly one outstanding challenge so stale or duplicate acknowledgements cannot
-/// refresh liveness or bias latency measurements.
+/// Keeps a bounded set of independently timed challenges. Retries preserve the oldest
+/// deadline; only an outstanding authenticated challenge can refresh liveness or sample RTT.
 #[derive(Debug)]
 pub(crate) struct HeartbeatTracker {
     interval: Duration,
     timeout: Duration,
     last_ack: Instant,
     last_inbound_probe: Option<Instant>,
-    pending: Option<(u64, Instant)>,
+    pending: VecDeque<(u64, Instant)>,
+    pending_reply: Option<u64>,
     sample: Option<QualitySample>,
     quality_change_gate: QualityChangeGate,
 }
@@ -86,14 +88,57 @@ impl HeartbeatTracker {
             timeout,
             last_ack: now,
             last_inbound_probe: None,
-            pending: None,
+            pending: VecDeque::new(),
+            pending_reply: None,
             sample: None,
             quality_change_gate: QualityChangeGate::default(),
         })
     }
 
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let expiry = match self.pending.front() {
+            Some((_, sent)) => sent.checked_add(self.timeout),
+            None => self
+                .last_ack
+                .checked_add(self.interval)
+                .and_then(|time| time.checked_add(self.timeout)),
+        }
+        .and_then(|time| time.checked_add(Duration::from_millis(50)));
+        let probe = if self.pending.len() < 32 && !self.timed_out(now) {
+            match self.pending.back() {
+                Some((_, sent)) => sent.checked_add(self.retry_spacing()),
+                None => self.last_ack.checked_add(self.interval),
+            }
+        } else {
+            None
+        };
+        let retry = self
+            .pending_reply
+            .and_then(|_| now.checked_add(Duration::from_millis(1)));
+        [expiry, probe, retry]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|time| {
+                // Failed local admission retries on a later tick, never twice at the same instant.
+                time.max(now.checked_add(Duration::from_millis(1)).unwrap_or(now))
+            })
+    }
+
+    // Keep at least one retry opportunity even for interval == timeout. The
+    // lower bound and 32-challenge cap bound work without extending first expiry.
+    fn retry_spacing(&self) -> Duration {
+        self.interval.min(self.timeout / 2).max(self.timeout / 32)
+    }
+
     pub(crate) fn should_probe(&self, now: Instant) -> bool {
-        self.pending.is_none() && now.saturating_duration_since(self.last_ack) >= self.interval
+        if self.timed_out(now) || self.pending.len() >= 32 {
+            return false;
+        }
+        match self.pending.back() {
+            None => now.saturating_duration_since(self.last_ack) >= self.interval,
+            Some((_, sent)) => now.saturating_duration_since(*sent) >= self.retry_spacing(),
+        }
     }
 
     /// Limits authenticated reply work from a peer without trusting its claimed time or nonce.
@@ -110,14 +155,30 @@ impl HeartbeatTracker {
         true
     }
 
+    /// Coalesce rate-admitted probes to one pending reply per session. The peer
+    /// retains all outstanding challenges, so replying to the newest is sufficient.
+    pub(crate) fn queue_reply(&mut self, challenge: u64) {
+        self.pending_reply = Some(challenge);
+    }
+
+    /// Failed local admission retains the reply; only successful admission retires it.
+    pub(crate) fn try_reply(&mut self, send: impl FnOnce(u64) -> Result<()>) -> Result<bool> {
+        let Some(challenge) = self.pending_reply else {
+            return Ok(false);
+        };
+        send(challenge)?;
+        self.pending_reply = None;
+        Ok(true)
+    }
+
     pub(crate) fn mark_sent(&mut self, challenge: u64, now: Instant) -> Result<()> {
         if !self.should_probe(now) {
             return Err(RnetError::new(
                 ErrorCode::InvalidState,
-                "heartbeat probe is not due or another probe is pending",
+                "heartbeat probe is not due or its deadline has expired",
             ));
         }
-        self.pending = Some((challenge, now));
+        self.pending.push_back((challenge, now));
         Ok(())
     }
 
@@ -127,10 +188,17 @@ impl HeartbeatTracker {
         received_at: Instant,
         processed_at: Instant,
     ) -> Option<QualitySample> {
-        let (expected, sent_at) = self.pending?;
-        let rtt = received_at.checked_duration_since(sent_at)?;
+        let (_, first_sent) = self.pending.front()?;
+        if received_at.checked_duration_since(*first_sent)? >= self.timeout {
+            return None;
+        }
+        let (_, sent_at) = self
+            .pending
+            .iter()
+            .find(|(expected, _)| *expected == challenge)?;
+        let rtt = received_at.checked_duration_since(*sent_at)?;
         processed_at.checked_duration_since(received_at)?;
-        if expected != challenge || rtt >= self.timeout {
+        if rtt >= self.timeout {
             return None;
         }
         let sample = match self.sample {
@@ -156,7 +224,7 @@ impl HeartbeatTracker {
                 }
             }
         };
-        self.pending = None;
+        self.pending.clear();
         // The event may sit in a bounded queue while the game loop is busy. Its enqueue time
         // measures RTT, but scheduling from that stale time would immediately false-timeout.
         self.last_ack = processed_at;
@@ -165,8 +233,8 @@ impl HeartbeatTracker {
     }
 
     pub(crate) fn timed_out(&self, now: Instant) -> bool {
-        match self.pending {
-            Some((_, sent_at)) => now.saturating_duration_since(sent_at) >= self.timeout,
+        match self.pending.front() {
+            Some((_, sent_at)) => now.saturating_duration_since(*sent_at) >= self.timeout,
             None => {
                 // A saturated local send queue must not keep a dead session alive forever just
                 // because no probe could be enqueued.

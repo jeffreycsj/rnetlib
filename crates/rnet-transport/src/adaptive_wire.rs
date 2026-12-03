@@ -1,18 +1,20 @@
 //! UDP control retransmission and KCP record transport for adaptive sessions.
 
 use crate::kcp::{KcpEngine, KcpTelemetryRegistry, RustKcpEngine};
-use crate::metrics::LatencyKind;
-use crate::state::Shared;
 use bytes::BytesMut;
 use rnet_core::{ErrorCode, Result, RnetError, Transport};
 use rnet_protocol::control::{encode_record, Record};
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
+
+#[path = "adaptive_wire_budget.rs"]
+mod budget;
+#[path = "adaptive_wire_schedule.rs"]
+mod schedule;
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_RETRY_ATTEMPTS: u8 = 50;
@@ -29,14 +31,17 @@ pub(crate) struct DatagramWire {
     max_session_queued_bytes: usize,
     max_runtime_queued_bytes: usize,
     kcp_queued_bytes: usize,
+    deferred_control_burst: HashMap<SocketAddr, u8>,
     started: Instant,
     engines: HashMap<SocketAddr, RustKcpEngine>,
     authorized_peers: HashMap<SocketAddr, u32>,
-    update_deadlines: BinaryHeap<Reverse<(u64, SocketAddr)>>,
+    update_deadlines: BTreeSet<(u64, SocketAddr)>,
     scheduled_updates: HashMap<SocketAddr, u64>,
     pending: HashMap<SocketAddr, PendingRecord>,
+    preflight_conversations: HashMap<SocketAddr, u32>,
     seen: HashMap<SocketAddr, SeenRecord>,
     active_input: Option<(SocketAddr, Vec<u8>)>,
+    active_response: Option<Vec<u8>>,
     active_pending: Option<(SocketAddr, Vec<u8>)>,
     scratch_peers: Vec<SocketAddr>,
     output_packets: Vec<(SocketAddr, Vec<u8>)>,
@@ -74,14 +79,17 @@ impl DatagramWire {
             max_session_queued_bytes,
             max_runtime_queued_bytes,
             kcp_queued_bytes: 0,
+            deferred_control_burst: HashMap::new(),
             started: Instant::now(),
             engines: HashMap::new(),
             authorized_peers: HashMap::new(),
-            update_deadlines: BinaryHeap::new(),
+            update_deadlines: BTreeSet::new(),
             scheduled_updates: HashMap::new(),
             pending: HashMap::new(),
+            preflight_conversations: HashMap::new(),
             seen: HashMap::new(),
             active_input: None,
+            active_response: None,
             active_pending: None,
             scratch_peers: Vec::new(),
             output_packets: Vec::new(),
@@ -106,9 +114,11 @@ impl DatagramWire {
         if let Some((endpoint, registry)) = &self.telemetry {
             registry.remove(*endpoint, peer);
         }
+        self.deferred_control_burst.remove(&peer);
         self.authorized_peers.remove(&peer);
-        self.scheduled_updates.remove(&peer);
+        self.cancel_update(peer);
         self.pending.remove(&peer);
+        self.preflight_conversations.remove(&peer);
         self.seen.remove(&peer);
         if self
             .active_input
@@ -167,7 +177,49 @@ impl DatagramWire {
     }
 
     pub(crate) fn revoke_authorization(&mut self, peer: SocketAddr) {
+        self.deferred_control_burst.remove(&peer);
         self.authorized_peers.remove(&peer);
+    }
+
+    /// Retains the client's own random conversation and exact cookie preflight for retry.
+    /// KCP reliability starts later, so these raw UDP requests need their own retry budget.
+    pub(crate) fn prepare_kcp_preflight(&mut self, peer: SocketAddr, conv: u32) -> Result<Vec<u8>> {
+        if self.pending.len() >= self.max_peers && !self.pending.contains_key(&peer) {
+            return Err(RnetError::new(
+                ErrorCode::RateLimited,
+                "KCP preflight limit reached",
+            ));
+        }
+        let bytes = crate::kcp_preflight::encode_hello(conv, &[]);
+        self.preflight_conversations.insert(peer, conv);
+        self.pending.insert(
+            peer,
+            PendingRecord {
+                bytes: bytes.clone(),
+                last_sent: Instant::now(),
+                attempts: 1,
+            },
+        );
+        Ok(bytes)
+    }
+
+    pub(crate) fn accept_kcp_challenge(
+        &mut self,
+        peer: SocketAddr,
+        conv: u32,
+        cookie: &[u8],
+    ) -> bool {
+        if self.preflight_conversations.get(&peer) != Some(&conv) {
+            return false;
+        }
+        let Some(pending) = self.pending.get_mut(&peer) else {
+            return false;
+        };
+        // Keep retrying the cookie-bearing hello until a valid KCP response arrives: creating
+        // our local engine does not prove the server received its authorization cookie.
+        pending.bytes = crate::kcp_preflight::encode_hello(conv, cookie);
+        pending.last_sent = Instant::now();
+        true
     }
 
     /// Returns zero or more complete records delivered by one socket datagram.
@@ -211,27 +263,31 @@ impl DatagramWire {
                 }
             };
             let before = engine.queued_bytes();
-            if !created {
-                engine.input(packet, now)?;
-            }
-            let mut records = Vec::new();
-            loop {
-                let mut record = BytesMut::new();
-                match engine.recv(&mut record)? {
-                    Some(_) => records.push(record.to_vec()),
-                    None => break,
+            // KCP may accept an ACK before rejecting a later segment in the same datagram.
+            // Reconcile its actual queue even when input/recv fails part way through.
+            let records = (|| -> Result<Vec<Vec<u8>>> {
+                if !created {
+                    engine.input(packet, now)?;
                 }
-            }
-            (
-                records,
-                engine.next_update_ms(),
-                before,
-                engine.queued_bytes(),
-            )
+                let mut records = Vec::new();
+                loop {
+                    let mut record = BytesMut::new();
+                    match engine.recv(&mut record)? {
+                        Some(_) => records.push(record.to_vec()),
+                        None => break,
+                    }
+                }
+                Ok(records)
+            })();
+            (records, now, before, engine.queued_bytes())
         };
         self.reconcile_kcp_bytes(before, after);
         self.schedule_update(peer, deadline);
-        Ok(records)
+        if records.is_ok() {
+            self.preflight_conversations.remove(&peer);
+            self.pending.remove(&peer);
+        }
+        records
     }
 
     /// Sends application data once for UDP, or queues it in KCP's reliable stream.
@@ -241,6 +297,7 @@ impl DatagramWire {
         peer: SocketAddr,
         record: &Record,
         max: usize,
+        control: bool,
     ) -> Result<()> {
         let bytes = encode_record(
             record,
@@ -251,7 +308,7 @@ impl DatagramWire {
             },
         )?;
         if self.kind == Transport::Kcp {
-            self.queue_kcp(peer, &bytes, false)?;
+            self.queue_kcp(peer, &bytes, control)?;
             self.schedule_update(peer, self.started.elapsed().as_millis() as u64);
             Ok(())
         } else {
@@ -289,18 +346,12 @@ impl DatagramWire {
                 attempts: 1,
             },
         );
-        if let Some((input_peer, request)) = &self.active_input {
-            if *input_peer == peer
-                && (self.seen.len() < self.max_peers || self.seen.contains_key(&peer))
-            {
-                self.seen.insert(
-                    peer,
-                    SeenRecord {
-                        request: request.clone(),
-                        response: Some(bytes),
-                    },
-                );
-            }
+        if self
+            .active_input
+            .as_ref()
+            .is_some_and(|(input_peer, _)| *input_peer == peer)
+        {
+            self.active_response = Some(bytes);
         }
         Ok(())
     }
@@ -320,18 +371,12 @@ impl DatagramWire {
             return Ok(());
         }
         socket.send_to(&bytes, peer).await?;
-        if let Some((input_peer, request)) = &self.active_input {
-            if *input_peer == peer
-                && (self.seen.len() < self.max_peers || self.seen.contains_key(&peer))
-            {
-                self.seen.insert(
-                    peer,
-                    SeenRecord {
-                        request: request.clone(),
-                        response: Some(bytes),
-                    },
-                );
-            }
+        if self
+            .active_input
+            .as_ref()
+            .is_some_and(|(input_peer, _)| *input_peer == peer)
+        {
+            self.active_response = Some(bytes);
         }
         Ok(())
     }
@@ -350,15 +395,7 @@ impl DatagramWire {
                 return (true, seen.response.clone());
             }
         }
-        if self.seen.len() < self.max_peers || self.seen.contains_key(&peer) {
-            self.seen.insert(
-                peer,
-                SeenRecord {
-                    request: bytes.to_vec(),
-                    response: None,
-                },
-            );
-        }
+        self.active_response = None;
         self.active_input = Some((peer, bytes.to_vec()));
         self.active_pending = self
             .pending
@@ -370,6 +407,19 @@ impl DatagramWire {
     /// A pending request is acknowledged only after its response was parsed successfully.
     pub(crate) fn end_input(&mut self, success: bool) {
         if success {
+            // Only a validated state-machine transition may replace the duplicate cache.
+            // Encrypted business/game data is authenticated but is not a control acknowledgement.
+            if let Some((peer, request)) = self.active_input.take() {
+                if self.seen.len() < self.max_peers || self.seen.contains_key(&peer) {
+                    self.seen.insert(
+                        peer,
+                        SeenRecord {
+                            request,
+                            response: self.active_response.take(),
+                        },
+                    );
+                }
+            }
             if let Some((peer, old_bytes)) = &self.active_pending {
                 let still_old = self
                     .pending
@@ -381,14 +431,12 @@ impl DatagramWire {
             }
         }
         self.active_input = None;
+        self.active_response = None;
         self.active_pending = None;
     }
 
     /// Retransmits due UDP control records without advancing Noise nonces.
     pub(crate) async fn retry(&mut self, socket: &UdpSocket) -> Vec<SocketAddr> {
-        if self.kind == Transport::Kcp {
-            return Vec::new();
-        }
         let now = Instant::now();
         let mut expired = Vec::new();
         self.scratch_peers.clear();
@@ -411,53 +459,6 @@ impl DatagramWire {
             pending.attempts += 1;
         }
         expired
-    }
-
-    /// Flushes KCP packets produced by record sends and acknowledgement processing.
-    pub(crate) async fn flush(&mut self, socket: &UdpSocket, shared: &Shared) {
-        if self.kind != Transport::Kcp {
-            return;
-        }
-        let now = self.started.elapsed().as_millis() as u64;
-        let mut updated = 0;
-        while updated < MAX_KCP_UPDATES_PER_FLUSH {
-            let Some(Reverse((deadline, peer))) = self.update_deadlines.peek().copied() else {
-                break;
-            };
-            if deadline > now {
-                break;
-            }
-            self.update_deadlines.pop();
-            if self.scheduled_updates.get(&peer) != Some(&deadline) {
-                continue;
-            }
-            let Some(engine) = self.engines.get_mut(&peer) else {
-                self.scheduled_updates.remove(&peer);
-                continue;
-            };
-            self.output_packets.clear();
-            if let Some(rtt) = engine.observed_rtt() {
-                shared.latencies.record(LatencyKind::KcpRtt, rtt);
-            }
-            engine.update(now, &mut |packet| {
-                self.output_packets.push((peer, packet.to_vec()))
-            });
-            let next = engine.next_update_ms();
-            self.scheduled_updates.insert(peer, next);
-            self.update_deadlines.push(Reverse((next, peer)));
-            updated += 1;
-            let packets = std::mem::take(&mut self.output_packets);
-            for (packet_peer, packet) in &packets {
-                if socket.send_to(packet, packet_peer).await.is_err() {
-                    shared
-                        .metrics
-                        .protocol_errors
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            self.output_packets = packets;
-            self.output_packets.clear();
-        }
     }
 
     fn engine(&mut self, peer: SocketAddr) -> Result<&mut RustKcpEngine> {
@@ -491,56 +492,6 @@ impl DatagramWire {
                 Ok(entry.insert(engine))
             }
         }
-    }
-
-    fn queue_kcp(&mut self, peer: SocketAddr, bytes: &[u8], control: bool) -> Result<()> {
-        let current_total = self.kcp_queued_bytes;
-        let max_runtime_queued_bytes = self.max_runtime_queued_bytes;
-        let data_runtime_limit =
-            max_runtime_queued_bytes.saturating_sub((max_runtime_queued_bytes / 16).min(64 * 1024));
-        let max_session_queued_bytes = self.max_session_queued_bytes;
-        let data_session_limit =
-            max_session_queued_bytes.saturating_sub((max_session_queued_bytes / 16).min(4 * 1024));
-        let (before, added, after) = {
-            let engine = self.engine(peer)?;
-            let before = engine.queued_bytes();
-            let added = engine.queued_bytes_for(bytes.len());
-            let runtime_limit = if control {
-                max_runtime_queued_bytes
-            } else {
-                data_runtime_limit
-            };
-            let session_limit = if control {
-                max_session_queued_bytes
-            } else {
-                data_session_limit
-            };
-            if current_total.saturating_add(added) > runtime_limit
-                || before.saturating_add(added) > session_limit
-            {
-                return Err(RnetError::new(
-                    ErrorCode::WouldBlock,
-                    "KCP unacknowledged-byte budget is full",
-                ));
-            }
-            engine.send(bytes)?;
-            (before, added, engine.queued_bytes())
-        };
-        debug_assert!(after.saturating_sub(before) <= added);
-        self.reconcile_kcp_bytes(before, after);
-        Ok(())
-    }
-
-    fn reconcile_kcp_bytes(&mut self, before: usize, after: usize) {
-        self.kcp_queued_bytes = self
-            .kcp_queued_bytes
-            .saturating_sub(before)
-            .saturating_add(after);
-    }
-
-    fn schedule_update(&mut self, peer: SocketAddr, deadline: u64) {
-        self.scheduled_updates.insert(peer, deadline);
-        self.update_deadlines.push(Reverse((deadline, peer)));
     }
 }
 

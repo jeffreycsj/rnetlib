@@ -40,16 +40,22 @@ mod kcp_preflight;
 mod latest;
 mod lifecycle;
 mod metrics;
+mod prepared_endpoint;
 mod record_reader;
+pub use prepared_endpoint::PreparedEndpoint;
 mod runtime;
 mod runtime_adaptive;
 mod runtime_connect;
 mod runtime_observe;
 mod runtime_registry;
+mod security_state;
 mod session;
+pub use security_state::SessionSecurityState;
 mod session_close;
 mod state;
+mod tcp_io;
 mod tcp_socket;
+mod writable;
 
 #[cfg(test)]
 mod security_command_tests;
@@ -68,3 +74,13 @@ pub use metrics::{
 pub use rnet_protocol::control::SecurityMode;
 pub use runtime::NetworkRuntime;
 pub use session::SendOptions;
+
+#[cfg(test)]
+mod writable_tests;
+
+mod state_events;
+
+#[cfg(test)]
+mod control_queue_tests;
+
+mod outbound_queue;

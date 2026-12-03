@@ -125,7 +125,7 @@ Report exchange(rnet::GameRuntime &server, rnet::GameRuntime &client,
         ++report.received;
       }
     }
-    // Retry after positive-capacity polls, not only on Writable (transport capacity).
+    // Retry after positive-capacity polls, not only on Writable (a hint, not reserved capacity).
     if (server_session != 0)
       report.blocked += server_pending.flush([&](const Payload &p) { server.send(server_session, p); }, deadline);
     if (client_session != 0)

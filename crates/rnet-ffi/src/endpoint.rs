@@ -85,6 +85,7 @@ pub unsafe extern "C" fn rnet_client_connect(
         let endpoint = runtime_entry(runtime)?
             .network
             .connect_host(HostClientConfig {
+                bind_addr: None,
                 transport,
                 host,
                 port: config.remote_port,

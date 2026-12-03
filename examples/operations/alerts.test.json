@@ -9,9 +9,9 @@
         {"series": "up{job=\"rnet-game\",instance=\"idle\"}", "values": "1+0x10"},
         {"series": "rnet_current_endpoints{job=\"rnet-game\",instance=\"idle\"}", "values": "0+0x10"},
         {"series": "rnet_game_logger_enabled{job=\"rnet-game\",instance=\"idle\"}", "values": "1+0x10"},
-        {"series": "rnet_game_heartbeat_rtt_us{job=\"rnet-game\",instance=\"idle\",quantile=\"0.99\"}", "values": "999999+0x10"},
+        {"series": "rnet_game_heartbeat_rtt_seconds{job=\"rnet-game\",instance=\"idle\",quantile=\"0.99\"}", "values": "0.999999+0x10"},
         {"series": "rnet_game_heartbeat_rtt_samples_total{job=\"rnet-game\",instance=\"idle\"}", "values": "0+0x10"},
-        {"series": "rnet_game_heartbeat_rtt_us{job=\"rnet-game\",instance=\"old\",quantile=\"0.99\"}", "values": "999999+0x10"},
+        {"series": "rnet_game_heartbeat_rtt_seconds{job=\"rnet-game\",instance=\"old\",quantile=\"0.99\"}", "values": "0.999999+0x10"},
         {"series": "rnet_game_heartbeat_rtt_samples_total{job=\"rnet-game\",instance=\"old\"}", "values": "100+0x10"},
         {"series": "rnet_events_dropped_total{job=\"rnet-game\",instance=\"idle\"}", "values": "100 0 0 0 0 0 0 0 0 0 0"}
       ],
@@ -42,11 +42,11 @@
       "name": "heartbeat sample gating cannot borrow samples from another instance or runtime",
       "interval": "1m",
       "input_series": [
-        {"series": "rnet_game_heartbeat_rtt_us{job=\"rnet-game\",instance=\"a\",runtime=\"one\",quantile=\"0.99\"}", "values": "200000+0x8"},
+        {"series": "rnet_game_heartbeat_rtt_seconds{job=\"rnet-game\",instance=\"a\",runtime=\"one\",quantile=\"0.99\"}", "values": "0.2+0x8"},
         {"series": "rnet_game_heartbeat_rtt_samples_total{job=\"rnet-game\",instance=\"a\",runtime=\"one\"}", "values": "0+10x8"},
-        {"series": "rnet_game_heartbeat_rtt_us{job=\"rnet-game\",instance=\"a\",runtime=\"two\",quantile=\"0.99\"}", "values": "200000+0x8"},
+        {"series": "rnet_game_heartbeat_rtt_seconds{job=\"rnet-game\",instance=\"a\",runtime=\"two\",quantile=\"0.99\"}", "values": "0.2+0x8"},
         {"series": "rnet_game_heartbeat_rtt_samples_total{job=\"rnet-game\",instance=\"a\",runtime=\"two\"}", "values": "0+0x8"},
-        {"series": "rnet_game_heartbeat_rtt_us{job=\"rnet-game\",instance=\"b\",runtime=\"one\",quantile=\"0.99\"}", "values": "200000+0x8"},
+        {"series": "rnet_game_heartbeat_rtt_seconds{job=\"rnet-game\",instance=\"b\",runtime=\"one\",quantile=\"0.99\"}", "values": "0.2+0x8"},
         {"series": "rnet_game_heartbeat_rtt_samples_total{job=\"rnet-game\",instance=\"b\",runtime=\"one\"}", "values": "0+0x8"}
       ],
       "alert_rule_test": [

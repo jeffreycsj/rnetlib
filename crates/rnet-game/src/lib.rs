@@ -45,6 +45,7 @@ mod admission;
 mod clock_sync;
 mod clock_sync_runtime;
 mod config;
+mod connect_registration;
 mod diagnostics;
 mod diagnostics_summary;
 #[cfg(test)]
@@ -72,6 +73,7 @@ mod realtime;
 mod realtime_runtime;
 mod resume;
 mod resume_runtime;
+mod resume_security;
 mod runtime;
 mod scheduler;
 mod scheduler_runtime;
@@ -116,3 +118,10 @@ mod realtime_tests;
 mod resume_tests;
 #[cfg(test)]
 mod scheduler_tests;
+
+mod writable;
+
+#[cfg(test)]
+mod timer_runtime_tests;
+
+mod timers;

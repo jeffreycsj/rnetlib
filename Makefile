@@ -6,7 +6,7 @@ CLANGXX ?= clang++
 FUZZ_SECONDS ?= 10
 FUZZ_RSS_MB ?= 2048
 FUZZ_TARGET_DIR ?= $(CURDIR)/target/fuzz
-RNET_MSRV ?= 1.85.0
+RNET_MSRV ?= 1.87.0
 
 .PHONY: abi-check build check c-test cpp-test csharp-test doc-check native-doc-check fuzz-asan-smoke go-test header-check header-update loom-test miri-test package structure-check test
 .PHONY: dependency-check go-race msrv-check package-smoke
@@ -49,6 +49,8 @@ c-test: header-check
 	cargo build -p rnet-ffi
 	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude examples/c/tests/realtime.c target/debug/librnet.a -lpthread -ldl -lm -o target/rnet-c-realtime
 	./target/rnet-c-realtime
+	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude examples/c/tests/writable.c target/debug/librnet.a -lpthread -ldl -lm -o target/rnet-c-writable
+	./target/rnet-c-writable
 	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude examples/c/tests/poll_ownership.c target/debug/librnet.a -Wl,--wrap=rnet_game_poll_events -lpthread -ldl -lm -o target/rnet-c-poll-ownership
 	./target/rnet-c-poll-ownership poll-error
 	./target/rnet-c-poll-ownership handler-error
@@ -64,6 +66,8 @@ cpp-test: header-check
 	mkdir -p target
 	g++ -std=c++11 -Wall -Wextra -Werror -Iinclude -Icpp cpp/tests/poll_ownership.cpp -o target/rnet-cpp-poll-ownership
 	./target/rnet-cpp-poll-ownership
+	g++ -std=c++11 -Wall -Wextra -Werror -Iinclude -Icpp cpp/tests/keypair_ownership.cpp -o target/rnet-cpp-keypair-ownership
+	./target/rnet-cpp-keypair-ownership
 	cargo build -p rnet-ffi
 	g++ -std=c++11 -Wall -Wextra -Werror -Iinclude -Icpp examples/cpp/echo_smoke.cpp target/debug/librnet.a -lpthread -ldl -lm -o target/rnet-cpp-echo
 	./target/rnet-cpp-echo
@@ -73,6 +77,8 @@ cpp-test: header-check
 	./target/rnet-cpp-game-echo
 	g++ -std=c++11 -Wall -Wextra -Werror -Iinclude -Icpp examples/cpp/game_range_smoke.cpp target/debug/librnet.a -lpthread -ldl -lm -o target/rnet-cpp-game-range
 	./target/rnet-cpp-game-range
+	$(CXX) -std=c++11 -Wall -Wextra -Werror -Iinclude -Icpp cpp/tests/verifier.cpp target/debug/librnet.a -lpthread -ldl -lm -o target/rnet-cpp-verifier
+	./target/rnet-cpp-verifier
 	$(CXX) -std=c++11 -Wall -Wextra -Werror -Iinclude -Icpp cpp/tests/game_quickstart.cpp -o target/rnet-cpp-quickstart-contracts
 	./target/rnet-cpp-quickstart-contracts
 	$(CXX) -std=c++11 -Wall -Wextra -Werror -Iinclude -Icpp examples/cpp/game_quickstart.cpp target/debug/librnet.a -lpthread -ldl -lm -o target/rnet-cpp-game-quickstart

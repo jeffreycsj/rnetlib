@@ -121,7 +121,7 @@ fn persistent_send_backpressure_cannot_keep_a_session_alive_without_ack() {
 }
 
 #[test]
-fn probe_policy_rejects_invalid_intervals_and_concurrent_probes() {
+fn probe_policy_rejects_invalid_intervals_and_premature_retries() {
     let start = Instant::now();
     for (interval, timeout) in [
         (Duration::ZERO, Duration::from_secs(1)),
@@ -149,8 +149,8 @@ fn probe_policy_rejects_invalid_intervals_and_concurrent_probes() {
         .expect("due probe");
     assert_eq!(
         tracker
-            .mark_sent(2, start + Duration::from_secs(2))
-            .expect_err("probe already pending")
+            .mark_sent(2, start + Duration::from_millis(1500))
+            .expect_err("retry too early")
             .code(),
         ErrorCode::InvalidState
     );
@@ -164,4 +164,83 @@ fn repeated_inbound_probes_are_rate_limited_per_session() {
     assert!(tracker.admit_probe(start));
     assert!(!tracker.admit_probe(start + Duration::from_millis(999)));
     assert!(tracker.admit_probe(start + Duration::from_secs(1)));
+}
+
+#[test]
+fn lost_heartbeat_retries_without_moving_the_liveness_deadline() {
+    let start = Instant::now();
+    let mut h =
+        HeartbeatTracker::new(Duration::from_secs(1), Duration::from_secs(4), start).unwrap();
+    h.mark_sent(1, start + Duration::from_secs(1)).unwrap();
+    assert!(h.should_probe(start + Duration::from_secs(2)));
+    h.mark_sent(2, start + Duration::from_secs(2)).unwrap();
+    assert!(
+        h.timed_out(start + Duration::from_secs(5)),
+        "retries cannot extend the first challenge deadline"
+    );
+    let sample = h
+        .accept_ack(
+            2,
+            start + Duration::from_millis(2100),
+            start + Duration::from_millis(2100),
+        )
+        .unwrap();
+    assert_eq!(sample.last_rtt, Duration::from_millis(100));
+    assert!(!h.timed_out(start + Duration::from_secs(5)));
+    assert!(h
+        .accept_ack(
+            1,
+            start + Duration::from_millis(2200),
+            start + Duration::from_millis(2200)
+        )
+        .is_none());
+}
+
+#[test]
+fn pending_ack_survives_backpressure_and_coalesces_to_a_live_challenge() {
+    let now = Instant::now();
+    let mut peer =
+        HeartbeatTracker::new(Duration::from_secs(1), Duration::from_secs(5), now).unwrap();
+    let mut local =
+        HeartbeatTracker::new(Duration::from_secs(1), Duration::from_secs(5), now).unwrap();
+    peer.mark_sent(11, now + Duration::from_secs(1)).unwrap();
+    local.queue_reply(11);
+    let full = || rnet_core::RnetError::new(ErrorCode::WouldBlock, "full");
+    assert!(local.try_reply(|_| Err(full())).is_err());
+    peer.mark_sent(12, now + Duration::from_secs(2)).unwrap();
+    local.queue_reply(12);
+    assert!(local.try_reply(|_| Err(full())).is_err());
+    assert!(local
+        .try_reply(|challenge| {
+            assert!(peer
+                .accept_ack(
+                    challenge,
+                    now + Duration::from_millis(2100),
+                    now + Duration::from_millis(2100)
+                )
+                .is_some());
+            Ok(())
+        })
+        .unwrap());
+    assert!(!local
+        .try_reply(|_| panic!("successful ACK repeated"))
+        .unwrap());
+}
+
+#[test]
+fn timeout_equal_to_probe_interval_still_has_a_bounded_retry_opportunity() {
+    let now = Instant::now();
+    let interval = Duration::from_millis(100);
+    let mut tracker = HeartbeatTracker::new(interval, interval, now).unwrap();
+    tracker.mark_sent(1, now + interval).unwrap();
+    let retry = now + interval + Duration::from_millis(50);
+    assert!(
+        tracker.should_probe(retry),
+        "valid equal interval/timeout must not disable retries"
+    );
+    tracker.mark_sent(2, retry).unwrap();
+    assert!(
+        tracker.timed_out(now + interval + interval),
+        "retry moved the original deadline"
+    );
 }

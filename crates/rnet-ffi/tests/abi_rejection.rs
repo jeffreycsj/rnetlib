@@ -12,6 +12,7 @@ fn only_the_current_abi_and_exact_layout_are_accepted() {
         (1, std::mem::size_of::<RnetConfig>() as u32),
         (2, std::mem::size_of::<RnetConfig>() as u32),
         (3, std::mem::size_of::<RnetConfig>() as u32),
+        (4, std::mem::size_of::<RnetConfig>() as u32),
         (
             RNET_ABI_VERSION + 1,
             std::mem::size_of::<RnetConfig>() as u32,

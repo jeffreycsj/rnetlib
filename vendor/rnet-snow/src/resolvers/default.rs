@@ -20,11 +20,14 @@ use chacha20poly1305::ChaCha20Poly1305;
 #[cfg(feature = "use-xchacha20poly1305")]
 use chacha20poly1305::XChaCha20Poly1305;
 
-#[cfg(any(feature = "use-chacha20poly1305", feature = "use-xchacha20poly1305"))]
-use chacha20poly1305::{KeyInit, aead::AeadInPlace};
+#[cfg(all(
+    not(feature = "use-aes-gcm"),
+    any(feature = "use-chacha20poly1305", feature = "use-xchacha20poly1305")
+))]
+use chacha20poly1305::{KeyInit as _, aead::AeadInOut as _};
 
 #[cfg(feature = "use-aes-gcm")]
-use aes_gcm::Aes256Gcm;
+use aes_gcm::{Aes256Gcm, KeyInit as _, aead::AeadInOut as _};
 
 // PQ
 #[cfg(feature = "use-pqcrypto-kyber1024")]
@@ -32,16 +35,22 @@ use crate::params::KemChoice;
 #[cfg(feature = "use-pqcrypto-kyber1024")]
 use crate::types::Kem;
 #[cfg(feature = "p256")]
-use p256::{self, EncodedPoint, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{self, Sec1Point, elliptic_curve::sec1::ToSec1Point};
 #[cfg(feature = "use-pqcrypto-kyber1024")]
 use pqcrypto_kyber::kyber1024;
 #[cfg(feature = "use-pqcrypto-kyber1024")]
 use pqcrypto_traits::kem::{Ciphertext, PublicKey, SecretKey, SharedSecret};
 
 use super::CryptoResolver;
+#[cfg(any(
+    feature = "use-aes-gcm",
+    feature = "use-chacha20poly1305",
+    feature = "use-xchacha20poly1305"
+))]
+use crate::constants::TAGLEN;
 use crate::{
     Error,
-    constants::{CIPHERKEYLEN, TAGLEN},
+    constants::CIPHERKEYLEN,
     params::{CipherChoice, DHChoice, HashChoice},
     types::{Cipher, Dh, Hash, Random},
 };
@@ -98,6 +107,8 @@ impl CryptoResolver for DefaultResolver {
             HashChoice::Blake2s => Some(Box::<HashBLAKE2s>::default()),
             #[cfg(feature = "use-blake2")]
             HashChoice::Blake2b => Some(Box::<HashBLAKE2b>::default()),
+            #[cfg(feature = "use-blake3")]
+            HashChoice::Blake3 => Some(Box::<HashBlake3>::default()),
             _ => None,
         }
     }
@@ -136,7 +147,7 @@ struct Dh25519 {
 #[derive(Default)]
 struct P256 {
     privkey: [u8; 32],
-    pubkey: EncodedPoint,
+    pubkey: Sec1Point,
 }
 
 /// Wraps `aes-gcm`'s AES256-GCM implementation.
@@ -186,6 +197,13 @@ struct HashBLAKE2b {
 #[derive(Default)]
 struct HashBLAKE2s {
     hasher: Blake2s256,
+}
+
+/// Wraps `blake3`'s implementation
+#[cfg(feature = "use-blake3")]
+#[derive(Default)]
+struct HashBlake3 {
+    hasher: blake3::Hasher,
 }
 
 /// Wraps `kyber1024`'s implementation
@@ -245,6 +263,12 @@ impl Dh for Dh25519 {
         assert!(pubkey.len() >= 32, "invalid public key length passed into dh function");
         copy_slices!(&pubkey[..32], pubkey_owned);
         let result = MontgomeryPoint(pubkey_owned).mul_clamped(self.privkey).to_bytes();
+        // Low-order inputs remove the private key's contribution. Noise identities in this
+        // integration require contributory DH; never export the predictable all-zero secret.
+        use subtle::ConstantTimeEq;
+        if bool::from(result.ct_eq(&[0u8; CIPHERKEYLEN])) {
+            return Err(Error::Dh);
+        }
         copy_slices!(result, out);
         Ok(())
     }
@@ -255,7 +279,7 @@ impl P256 {
     fn derive_pubkey(&mut self) {
         let secret_key = p256::SecretKey::from_bytes(&self.privkey.into()).unwrap();
         let public_key = secret_key.public_key();
-        let encoded_pub = public_key.to_encoded_point(false);
+        let encoded_pub = public_key.to_sec1_point(false);
         self.pubkey = encoded_pub;
     }
 }
@@ -331,7 +355,11 @@ impl Cipher for CipherAesGcm {
         copy_slices!(plaintext, out);
 
         let tag = aead
-            .encrypt_in_place_detached(&nonce_bytes.into(), authtext, &mut out[0..plaintext.len()])
+            .encrypt_inout_detached(
+                &nonce_bytes.into(),
+                authtext,
+                (&mut out[0..plaintext.len()]).into(),
+            )
             .expect("Encryption failed!");
 
         copy_slices!(tag, &mut out[plaintext.len()..]);
@@ -351,15 +379,16 @@ impl Cipher for CipherAesGcm {
         let mut nonce_bytes = [0_u8; 12];
         copy_slices!(nonce.to_be_bytes(), &mut nonce_bytes[4..]);
 
-        let message_len = ciphertext.len() - TAGLEN;
+        let (message, tag) = ciphertext.split_last_chunk::<TAGLEN>().ok_or(Error::Decrypt)?;
+        let message_len = message.len();
 
-        copy_slices!(ciphertext[..message_len], out);
+        copy_slices!(message, out);
 
-        aead.decrypt_in_place_detached(
+        aead.decrypt_inout_detached(
             &nonce_bytes.into(),
             authtext,
-            &mut out[..message_len],
-            ciphertext[message_len..].into(),
+            (&mut out[..message_len]).into(),
+            tag.into(),
         )
         .map(|()| message_len)
         .map_err(|_| Error::Decrypt)
@@ -383,7 +412,11 @@ impl Cipher for CipherChaChaPoly {
         copy_slices!(plaintext, out);
 
         let tag = ChaCha20Poly1305::new(&self.key.into())
-            .encrypt_in_place_detached(&nonce_bytes.into(), authtext, &mut out[0..plaintext.len()])
+            .encrypt_inout_detached(
+                &nonce_bytes.into(),
+                authtext,
+                (&mut out[0..plaintext.len()]).into(),
+            )
             .unwrap();
 
         copy_slices!(tag, &mut out[plaintext.len()..]);
@@ -401,16 +434,17 @@ impl Cipher for CipherChaChaPoly {
         let mut nonce_bytes = [0_u8; 12];
         copy_slices!(nonce.to_le_bytes(), &mut nonce_bytes[4..]);
 
-        let message_len = ciphertext.len() - TAGLEN;
+        let (message, tag) = ciphertext.split_last_chunk::<TAGLEN>().ok_or(Error::Decrypt)?;
+        let message_len = message.len();
 
-        copy_slices!(ciphertext[..message_len], out);
+        copy_slices!(message, out);
 
         ChaCha20Poly1305::new(&self.key.into())
-            .decrypt_in_place_detached(
+            .decrypt_inout_detached(
                 &nonce_bytes.into(),
                 authtext,
-                &mut out[..message_len],
-                ciphertext[message_len..].into(),
+                (&mut out[..message_len]).into(),
+                tag.into(),
             )
             .map_err(|_| Error::Decrypt)?;
 
@@ -435,7 +469,11 @@ impl Cipher for CipherXChaChaPoly {
         copy_slices!(plaintext, out);
 
         let tag = XChaCha20Poly1305::new(&self.key.into())
-            .encrypt_in_place_detached(&nonce_bytes.into(), authtext, &mut out[0..plaintext.len()])
+            .encrypt_inout_detached(
+                &nonce_bytes.into(),
+                authtext,
+                (&mut out[0..plaintext.len()]).into(),
+            )
             .unwrap();
 
         copy_slices!(tag, &mut out[plaintext.len()..]);
@@ -453,16 +491,17 @@ impl Cipher for CipherXChaChaPoly {
         let mut nonce_bytes = [0_u8; 24];
         copy_slices!(&nonce.to_le_bytes(), &mut nonce_bytes[16..]);
 
-        let message_len = ciphertext.len() - TAGLEN;
+        let (message, tag) = ciphertext.split_last_chunk::<TAGLEN>().ok_or(Error::Decrypt)?;
+        let message_len = message.len();
 
-        copy_slices!(ciphertext[..message_len], out);
+        copy_slices!(message, out);
 
         XChaCha20Poly1305::new(&self.key.into())
-            .decrypt_in_place_detached(
+            .decrypt_inout_detached(
                 &nonce_bytes.into(),
                 authtext,
-                &mut out[..message_len],
-                ciphertext[message_len..].into(),
+                (&mut out[..message_len]).into(),
+                tag.into(),
             )
             .map_err(|_| Error::Decrypt)?;
 
@@ -582,6 +621,34 @@ impl Hash for HashBLAKE2s {
     }
 }
 
+#[cfg(feature = "use-blake3")]
+impl Hash for HashBlake3 {
+    fn name(&self) -> &'static str {
+        "BLAKE3"
+    }
+
+    fn block_len(&self) -> usize {
+        blake3::BLOCK_LEN
+    }
+
+    fn hash_len(&self) -> usize {
+        blake3::OUT_LEN
+    }
+
+    fn reset(&mut self) {
+        self.hasher = blake3::Hasher::new();
+    }
+
+    fn input(&mut self, data: &[u8]) {
+        self.hasher.update(data);
+    }
+
+    fn result(&mut self, out: &mut [u8]) {
+        let hash = self.hasher.finalize();
+        out[..blake3::OUT_LEN].copy_from_slice(hash.as_bytes());
+    }
+}
+
 #[cfg(feature = "use-pqcrypto-kyber1024")]
 impl Default for Kyber1024 {
     fn default() -> Self {
@@ -659,9 +726,9 @@ mod tests {
         let mut hasher = HashSHA256::default();
         hasher.input(b"abc");
         hasher.result(&mut output);
-        assert!(
-            hex::encode(output)
-                == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert_eq!(
+            hex::encode(output),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 
@@ -676,17 +743,17 @@ mod tests {
         let mut output1 = [0_u8; 32];
         let mut hasher = HashSHA256::default();
         hasher.hmac(&key, &data, &mut output1);
-        assert!(
-            hex::encode(output1)
-                == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        assert_eq!(
+            hex::encode(output1),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
         );
 
         let mut output2 = [0_u8; 64];
         let mut hasher = HashSHA512::default();
         hasher.hmac(&key, &data, &mut output2);
-        assert!(
-            hex::encode(output2)
-                == "fa73b0089d56a284efb0f0756c890be9\
+        assert_eq!(
+            hex::encode(output2),
+            "fa73b0089d56a284efb0f0756c890be9\
                                      b1b5dbdd8ee81a3655f83e33b2279d39\
                                      bf3e848279a722c806b485a47e67c807\
                                      b946a337bee8942674278859e13292fb"
@@ -701,9 +768,9 @@ mod tests {
         let mut hasher = HashBLAKE2b::default();
         hasher.input(b"abc");
         hasher.result(&mut output);
-        assert!(
-            hex::encode(output)
-                == "ba80a53f981c4d0d6a2797b69f12f6e9\
+        assert_eq!(
+            hex::encode(output),
+            "ba80a53f981c4d0d6a2797b69f12f6e9\
                                     4c212f14685ac4b74b12bb6fdbffa2d1\
                                     7d87c5392aab792dc252d5de4533cc95\
                                     18d38aa8dbf1925ab92386edd4009923"
@@ -718,10 +785,30 @@ mod tests {
         let mut hasher = HashBLAKE2s::default();
         hasher.input(b"abc");
         hasher.result(&mut output);
-        assert!(
-            hex::encode(output)
-                == "508c5e8c327c14e2e1a72ba34eeb452f\
+        assert_eq!(
+            hex::encode(output),
+            "508c5e8c327c14e2e1a72ba34eeb452f\
                     37458b209ed63a294d999b4c86675982"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "use-blake3")]
+    fn test_blake3() {
+        let mut output = [0_u8; 32];
+        let mut hasher = HashBlake3::default();
+        hasher.result(&mut output);
+        assert_eq!(
+            hex::encode(output),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+
+        hasher.reset();
+        hasher.input(b"abc");
+        hasher.result(&mut output);
+        assert_eq!(
+            hex::encode(output),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
         );
     }
 
@@ -782,13 +869,13 @@ mod tests {
         let mut cipher1 = CipherAesGcm::default();
         cipher1.set(&key);
         cipher1.encrypt(nonce, &authtext, &plaintext, &mut ciphertext);
-        assert!(hex::encode(ciphertext) == "530f8afbc74536b9a963b4f1c4cb738b");
+        assert_eq!(hex::encode(ciphertext), "530f8afbc74536b9a963b4f1c4cb738b");
 
         let mut resulttext = [0_u8; 1];
         let mut cipher2 = CipherAesGcm::default();
         cipher2.set(&key);
         cipher2.decrypt(nonce, &authtext, &ciphertext, &mut resulttext).unwrap();
-        assert!(resulttext[0] == 0);
+        assert_eq!(resulttext[0], 0);
         ciphertext[0] ^= 1;
         assert!(cipher2.decrypt(nonce, &authtext, &ciphertext, &mut resulttext).is_err());
 
@@ -798,16 +885,16 @@ mod tests {
         let mut cipher3 = CipherAesGcm::default();
         cipher3.set(&key);
         cipher3.encrypt(nonce, &authtext, &plaintext2, &mut ciphertext2);
-        assert!(
-            hex::encode(ciphertext2)
-                == "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+        assert_eq!(
+            hex::encode(ciphertext2),
+            "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
         );
 
         let mut resulttext2 = [1_u8; 16];
         let mut cipher4 = CipherAesGcm::default();
         cipher4.set(&key);
         cipher4.decrypt(nonce, &authtext, &ciphertext2, &mut resulttext2).unwrap();
-        assert!(plaintext2 == resulttext2);
+        assert_eq!(plaintext2, resulttext2);
         ciphertext2[0] ^= 1;
         assert!(cipher4.decrypt(nonce, &authtext, &ciphertext2, &mut resulttext2).is_err());
     }
@@ -829,7 +916,7 @@ mod tests {
         let mut cipher2 = CipherChaChaPoly::default();
         cipher2.set(&key);
         cipher2.decrypt(nonce, &authtext, &ciphertext, &mut resulttext).unwrap();
-        assert!(resulttext[0] == 0);
+        assert_eq!(resulttext[0], 0);
         ciphertext[0] ^= 1;
         assert!(cipher2.decrypt(nonce, &authtext, &ciphertext, &mut resulttext).is_err());
     }
@@ -851,7 +938,7 @@ mod tests {
         let mut cipher2 = CipherChaChaPoly::default();
         cipher2.set(&key);
         cipher2.decrypt(nonce, &authtext, &ciphertext, &mut resulttext).unwrap();
-        assert!(hex::encode(resulttext) == hex::encode(plaintext));
+        assert_eq!(hex::encode(resulttext), hex::encode(plaintext));
     }
 
     #[test]
@@ -871,7 +958,7 @@ mod tests {
         let mut cipher2 = CipherXChaChaPoly::default();
         cipher2.set(&key);
         cipher2.decrypt(nonce, &authtext, &ciphertext, &mut resulttext).unwrap();
-        assert!(hex::encode(resulttext) == hex::encode(plaintext));
+        assert_eq!(hex::encode(resulttext), hex::encode(plaintext));
     }
 
     #[test]
@@ -938,7 +1025,7 @@ mod tests {
                                  6d206f74686572207468616e20617320\
                                  2fe2809c776f726b20696e2070726f67\
                                  726573732e2fe2809d";
-        assert!(hex::encode(&out[..ciphertext.len()]) == desired_plaintext);
+        assert_eq!(hex::encode(&out[..ciphertext.len()]), desired_plaintext);
     }
 
     #[test]

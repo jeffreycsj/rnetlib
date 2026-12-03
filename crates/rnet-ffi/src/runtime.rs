@@ -93,6 +93,8 @@ pub(crate) fn runtime_config(config: RnetConfig) -> rnet_core::Result<RuntimeCon
     runtime_config.handshake_burst_per_ip = config.handshake_burst_per_ip;
     runtime_config.ipv6_admission_prefix_bits = u8::try_from(config.ipv6_admission_prefix_bits)
         .map_err(|_| RnetError::new(ErrorCode::InvalidArgument, "invalid IPv6 prefix width"))?;
+    runtime_config.tcp_write_timeout = Duration::from_millis(config.tcp_write_timeout_ms);
+    runtime_config.tcp_idle_timeout = Duration::from_millis(config.tcp_idle_timeout_ms);
     runtime_config.handshake_timeout = Duration::from_millis(config.handshake_timeout_ms);
     runtime_config.connect_timeout = Duration::from_millis(config.connect_timeout_ms);
     runtime_config.dns_timeout = Duration::from_millis(config.dns_timeout_ms);
@@ -140,6 +142,7 @@ unsafe fn register_runtime(
             Some(ClientSecurity::with_verifier(
                 local_key,
                 Arc::new(move |key| unsafe {
+                    let _guard = crate::registry::VerifyCallbackGuard::enter();
                     verify(user_data as *mut _, key.as_ptr(), key.len()) != 0
                 }),
             ))
@@ -177,6 +180,9 @@ unsafe fn register_runtime(
 /// for final events/buffer release, then destroy. Forbidden from logger callbacks.
 pub extern "C" fn rnet_runtime_stop(runtime: u64, drain_timeout_ms: u32) -> i32 {
     ffi_status(|| {
+        if crate::registry::IN_VERIFY_CALLBACK.with(Cell::get) {
+            return invalid_state("shutdown cannot be called from a server verifier callback");
+        }
         if IN_LOG_CALLBACK.with(Cell::get) {
             return invalid_state("stop cannot be called from the logger callback");
         }
@@ -205,6 +211,9 @@ pub extern "C" fn rnet_runtime_stop(runtime: u64, drain_timeout_ms: u32) -> i32 
 /// calls. On failure keep the handle and resolve/retry. Forbidden from logger callbacks.
 pub extern "C" fn rnet_runtime_destroy(runtime: u64) -> i32 {
     ffi_status(|| {
+        if crate::registry::IN_VERIFY_CALLBACK.with(Cell::get) {
+            return invalid_state("shutdown cannot be called from a server verifier callback");
+        }
         if IN_LOG_CALLBACK.with(Cell::get) {
             return invalid_state("destroy cannot be called from the logger callback");
         }

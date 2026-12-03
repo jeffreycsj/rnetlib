@@ -54,12 +54,25 @@ def inspect(manifest, *, locked=True):
     return metadata
 
 
+def validate_fuzz_alignment(runtime, fuzz):
+    """ASan must exercise the production cipher implementations, not newer fuzz-only ones."""
+    names = {'rnet-snow', 'curve25519-dalek', 'ring', 'aes', 'aes-gcm',
+             'chacha20', 'chacha20poly1305', 'sha2', 'blake2'}
+    def versions(metadata):
+        return {(p['name'], p['version'], p.get('source')) for p in metadata['packages']
+                if p['name'] in names}
+    if versions(runtime) != versions(fuzz):
+        raise ValueError('fuzz and runtime crypto versions differ; align both lockfiles before qualification')
+
+
 def main():
     from check_snow_source import verify
     verify(ROOT / 'vendor/rnet-snow')
+    graphs = []
     for manifest in (ROOT / 'Cargo.toml', ROOT / 'fuzz/Cargo.toml'):
-        inspect(manifest)
+        graphs.append(inspect(manifest))
         print(f'Verified crypto graph: {manifest}')
+    validate_fuzz_alignment(*graphs)
 
 
 if __name__ == '__main__':

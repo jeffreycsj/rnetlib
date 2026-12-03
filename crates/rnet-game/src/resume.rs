@@ -40,6 +40,8 @@ impl SelectedProtocol {
 pub(crate) struct ResumeClaim {
     pub(crate) old_session: Handle,
     pub(crate) identity: Vec<u8>,
+    /// Retained observation is live until old-route teardown, then keeps its committed mode.
+    pub(crate) security: Option<rnet_transport::SessionSecurityState>,
 }
 
 impl Drop for ResumeClaim {
@@ -64,6 +66,7 @@ struct TicketEntry {
     protocol_version: u32,
     identity: Vec<u8>,
     expires: Instant,
+    security: Option<rnet_transport::SessionSecurityState>,
 }
 
 impl Drop for TicketEntry {
@@ -158,11 +161,25 @@ impl ResumeRegistry {
                 protocol_version: scope.protocol.version,
                 identity: identity.to_vec(),
                 expires,
+                security: None,
             },
         );
         self.by_session.insert(scope.session, nonce);
         self.expiries.entry(expires).or_default().insert(nonce);
         Ok(ticket)
+    }
+
+    /// Bind the freshly issued local credential while still holding the resume registry lock.
+    pub(crate) fn attach_security(
+        &mut self,
+        ticket: &[u8],
+        security: rnet_transport::SessionSecurityState,
+    ) {
+        let nonce: [u8; NONCE_LEN] = ticket[..NONCE_LEN].try_into().expect("issued ticket");
+        self.entries
+            .get_mut(&nonce)
+            .expect("issued ticket")
+            .security = Some(security);
     }
 
     /// An invalid peer/protocol cannot burn another client's ticket. A valid claim is consumed
@@ -197,6 +214,7 @@ impl ResumeRegistry {
         Ok(ResumeClaim {
             old_session: entry.old_session,
             identity: std::mem::take(&mut entry.identity),
+            security: entry.security.take(),
         })
     }
 

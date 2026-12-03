@@ -44,7 +44,7 @@ let listener = runtime.listen(GameServerConfig::for_profile(
 
 Create the client runtime with `GameRuntime::new_with_client_security` and a pinned server public key, then call `connect` with a numeric address or `connect_host` with a hostname. The server receives `GameEvent::AuthRequest` and calls `auth_decide` after validating the join ticket. Both peers receive `GameEvent::SessionReady` before they use `send(session, payload)` and `poll(...)`. No business message type, stream ID, or transport argument is required on send. The server alone can call `set_encryption` or `rekey`; clients follow the authenticated change using the same session handle.
 
-Equivalent helpers are `rnet_game_profile_defaults` in C, `rnet::game_*_options(GameProfile)` in C++11, and `Game*ConfigForProfile` in Go. Profiles only create existing configs; they are not transmitted and never change a live session's transport.
+Equivalent helpers are `rnet_game_profile_defaults` in C, `rnet::game_*_options(GameProfile)` in C++11, `Game*ConfigForProfile` in Go, and `GameProfiles.Defaults(GameProfile)` in C#. Profiles only create existing configs; they are not transmitted and never change a live session's transport.
 
 Sending and receiving use the same event loop on servers and clients. Keep polling for the lifetime of the runtime; internal handshake, heartbeat, clock-sync and security controls also advance through `poll`:
 
@@ -89,7 +89,7 @@ The [game networking guide](docs/game-networking.md#sending-and-receiving) conta
 
 For replaceable state snapshots, use `send_latest(session, key, payload)`. Rust/C/C++11/Go/C# also expose `send_latest_with_tick` / `SendLatestWithTick` and explicit realtime flushing; [signatures and limits](docs/game-networking.md) explain tick presence and transport-admission counts. Explicit flushing does not replace polling. Repeated sends with the same `(session, key)` coalesce in a bounded game queue before `poll(...)` or `flush_realtime(capacity)` forwards them. TCP/KCP can also replace a keyed snapshot while it remains in the transport-pending slot; once the I/O worker takes the slot, socket writes and KCP-owned data cannot be recalled. `transport_latest_snapshot()` exposes pending replacements, irreversible worker pickups and admission failures by stable reason. Ordinary reliable sends retain FIFO semantics.
 
-Use `GameProtocol::new(id, min_version, max_version)` with `listen` / `connect` (or `connect_host`). Bounds are inclusive; equal bounds require an exact application version. The server chooses the highest common version under authenticated control, and `selected_protocol_version(session)` exposes it during authorization. Both peers must poll until game readiness. C, C++11, Go and C# use the same min/max configuration through their ordinary listen/connect/resume methods; there are no separate range aliases. Previous SDK wire formats and ABI layouts are rejected; the sole current ABI discriminator is 4. See the [negotiation integration test](crates/rnet-game/tests/game_range.rs) and [C++11 example](examples/cpp/game_range_smoke.cpp).
+Use `GameProtocol::new(id, min_version, max_version)` with `listen` / `connect` (or `connect_host`). Bounds are inclusive; equal bounds require an exact application version. The server chooses the highest common version under authenticated control, and `selected_protocol_version(session)` exposes it during authorization. Both peers must poll until game readiness. C, C++11, Go and C# use the same min/max configuration through their ordinary listen/connect/resume methods; there are no separate range aliases. Previous SDK wire formats and ABI layouts are rejected; the sole current ABI discriminator is 5. See the [negotiation integration test](crates/rnet-game/tests/game_range.rs) and [C++11 example](examples/cpp/game_range_smoke.cpp).
 
 See the [game networking guide](docs/game-networking.md), the [TCP/UDP/KCP integration test](crates/rnet-game/tests/game_runtime.rs), the [C++11 example](examples/cpp/game_echo_smoke.cpp), and the [Go quickstart](examples/go/game_quickstart/runtime.go) for client setup and event handling. Additional security transitions are covered by the [Go tests](go/rnet/game_test.go). Raw UDP does not guarantee delivery; choose KCP or TCP if your game requires reliable messages.
 
@@ -107,7 +107,7 @@ See [Getting started](docs/getting-started.md) for transport-level Rust, C, C++1
 
 ## Build and test
 
-Requirements are Rust 1.85 or newer, C11 and C++11 compilers, Go 1.22 or newer, .NET SDK 8+ for the C# checks/package, and a Linux-like linker. Header automation and packaging require Python 3.10 or newer; documentation checks additionally require Clang/Clang++ with JSON AST support (validated locally with Clang 17). No Python packages are required. CI runs the script tests on Python 3.10 and 3.14; both must pass before the Linux SDK build and upload job can run. C example failure tests use Linux linker `--wrap` support.
+Requirements are Rust 1.87 or newer, C11 and C++11 compilers, Go 1.22 or newer, .NET SDK 8+ for the C# checks/package, and a Linux-like linker. Header automation and packaging require Python 3.10 or newer; documentation checks additionally require Clang/Clang++ with JSON AST support (validated locally with Clang 17). No Python packages are required. CI runs the script tests on Python 3.10 and 3.14; both must pass before the Linux SDK build and upload job can run. C example failure tests use Linux linker `--wrap` support.
 
 `include/rnet.h` is generated, not hand-maintained. Edit the Rust FFI declarations
 and their documentation, then run `make header-update` and review the diff.
@@ -207,3 +207,7 @@ example thresholds are not production guarantees. `make check` also requires `pr
 ## License
 
 RNet is licensed under the [MIT License](LICENSE).
+
+
+GitHub Packages 已发布 `0.1.0-rc.1`：[NuGet / OCI 接入说明](docs/github-packages.md)。
+两个包当前为 private，安装需要包读取权限和认证；现有 Release SDK 下载方式保持不变。

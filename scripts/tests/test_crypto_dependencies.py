@@ -53,3 +53,10 @@ class CryptoDependencyTests(unittest.TestCase):
             with self.subTest(owner=owner), self.assertRaises(ValueError): self.module.validate(data, ROOT)
         data = self.metadata(); del data['packages'][2]['dependencies'][1]['path']
         with self.assertRaises(ValueError): self.module.validate(data, ROOT)
+
+    def test_fuzz_must_use_the_same_crypto_versions_as_runtime(self):
+        main = {'packages': [{'name': 'sha2', 'version': '0.11.0', 'source': 'registry'}]}
+        fuzz = {'packages': [{'name': 'sha2', 'version': '0.11.3', 'source': 'registry'}]}
+        with self.assertRaises(ValueError): self.module.validate_fuzz_alignment(main, fuzz)
+        self.module.validate_fuzz_alignment(main, main)
+        with self.assertRaises(ValueError): self.module.validate_fuzz_alignment(main, {'packages': []})

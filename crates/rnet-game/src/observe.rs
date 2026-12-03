@@ -3,7 +3,7 @@
 use crate::runtime::GameRuntime;
 use crate::RangeBufferSnapshot;
 use rnet_observe::{LatencyHistogram, LatencySnapshot};
-use rnet_transport::{LatencyMetricSnapshot, MetricsSnapshot, LATENCY_KIND_COUNT};
+use rnet_transport::{LatencyKind, LatencyMetricSnapshot, MetricsSnapshot, LATENCY_KIND_COUNT};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -180,7 +180,9 @@ impl GameRuntime {
     /// The owned UTF-8 text also includes game queues, resume, clock, protocol and logger metrics.
     /// Reading it does not reset counters/windows; concurrent updates are not one atomic snapshot.
     pub fn prometheus_snapshot(&self) -> String {
-        let mut output = self.network.prometheus_snapshot();
+        let mut output = self
+            .metrics_snapshot()
+            .prometheus_snapshot(&self.latency_snapshot());
         let latest = self.transport_latest_snapshot();
         for (name, value) in [
             (
@@ -220,7 +222,7 @@ impl GameRuntime {
                 latest.admission_other_failures,
             ),
         ] {
-            let _ = writeln!(output, "# TYPE {name} counter\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "counter", value);
         }
         let metrics = self.heartbeat_metrics_snapshot();
         for (name, value) in [
@@ -255,25 +257,12 @@ impl GameRuntime {
                 metrics.rtt.sample_count,
             ),
         ] {
-            let _ = writeln!(output, "# TYPE {name} counter\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "counter", value);
         }
-        output.push_str("# TYPE rnet_game_heartbeat_rtt_us gauge\n");
-        for (quantile, value) in [
-            ("0.5", metrics.rtt.p50_us),
-            ("0.9", metrics.rtt.p90_us),
-            ("0.95", metrics.rtt.p95_us),
-            ("0.99", metrics.rtt.p99_us),
-            ("0.999", metrics.rtt.p999_us),
-        ] {
-            let _ = writeln!(
-                output,
-                "rnet_game_heartbeat_rtt_us{{quantile=\"{quantile}\"}} {value}"
-            );
-        }
-        let _ = writeln!(
-            output,
-            "# TYPE rnet_game_heartbeat_rtt_max_us gauge\nrnet_game_heartbeat_rtt_max_us {}",
-            metrics.rtt.max_us
+        rnet_observe::metric_latencies(
+            &mut output,
+            "rnet_game_heartbeat_rtt",
+            &[("", metrics.rtt)],
         );
         let clock = self.clock_sync_metrics_snapshot();
         for (name, value) in [
@@ -283,13 +272,14 @@ impl GameRuntime {
             ("rnet_game_clock_rejected_total", clock.rejected),
             ("rnet_game_clock_send_failures_total", clock.send_failures),
         ] {
-            let _ = writeln!(output, "# TYPE {name} counter\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "counter", value);
         }
         let protocol = self.protocol_metrics_snapshot();
-        let _ = writeln!(
-            output,
-            "# TYPE rnet_game_plaintext_invalid_envelopes_dropped_total counter\nrnet_game_plaintext_invalid_envelopes_dropped_total {}",
-            protocol.plaintext_invalid_envelopes_dropped
+        rnet_observe::metric_scalar(
+            &mut output,
+            "rnet_game_plaintext_invalid_envelopes_dropped_total",
+            "counter",
+            protocol.plaintext_invalid_envelopes_dropped,
         );
         let realtime = self.realtime_queue_snapshot();
         for (name, value) in [
@@ -309,7 +299,7 @@ impl GameRuntime {
             ("rnet_game_realtime_send_failed_total", realtime.send_failed),
             ("rnet_game_realtime_forwarded_total", realtime.forwarded),
         ] {
-            let _ = writeln!(output, "# TYPE {name} counter\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "counter", value);
         }
         for (name, value) in [
             (
@@ -318,7 +308,7 @@ impl GameRuntime {
             ),
             ("rnet_game_realtime_queued_bytes", realtime.queued_bytes),
         ] {
-            let _ = writeln!(output, "# TYPE {name} gauge\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "gauge", value);
         }
         let scheduled = self.scheduled_queue_snapshot();
         for (name, value) in [
@@ -344,7 +334,7 @@ impl GameRuntime {
                 scheduled.backpressure_requeued,
             ),
         ] {
-            let _ = writeln!(output, "# TYPE {name} counter\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "counter", value);
         }
         for (name, value) in [
             (
@@ -353,50 +343,47 @@ impl GameRuntime {
             ),
             ("rnet_game_scheduled_queued_bytes", scheduled.queued_bytes),
         ] {
-            let _ = writeln!(output, "# TYPE {name} gauge\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "gauge", value);
         }
-        output.push_str("# TYPE rnet_game_scheduled_admitted_by_priority_total counter\n");
-        output.push_str("# TYPE rnet_game_scheduled_forwarded_by_priority_total counter\n");
-        for (index, priority) in ["low", "normal", "high", "critical"].iter().enumerate() {
-            let _ = writeln!(
-                output,
-                "rnet_game_scheduled_admitted_by_priority_total{{priority=\"{priority}\"}} {}",
-                scheduled.admitted_by_priority[index]
-            );
-            let _ = writeln!(
-                output,
-                "rnet_game_scheduled_forwarded_by_priority_total{{priority=\"{priority}\"}} {}",
-                scheduled.forwarded_by_priority[index]
-            );
+        for (name, counts) in [
+            (
+                "rnet_game_scheduled_admitted_by_priority_total",
+                scheduled.admitted_by_priority,
+            ),
+            (
+                "rnet_game_scheduled_forwarded_by_priority_total",
+                scheduled.forwarded_by_priority,
+            ),
+        ] {
+            rnet_observe::metric_header(&mut output, name, "counter");
+            for (index, priority) in ["low", "normal", "high", "critical"].iter().enumerate() {
+                let _ = writeln!(
+                    output,
+                    "{name}{{priority=\"{priority}\"}} {}",
+                    counts[index]
+                );
+            }
         }
         for (metric, latency) in [
-            ("rnet_game_scheduled_queue_delay_us", scheduled.queue_delay),
+            ("rnet_game_scheduled_queue_delay", scheduled.queue_delay),
             (
-                "rnet_game_scheduled_tick_queue_delay_us",
+                "rnet_game_scheduled_tick_queue_delay",
                 scheduled.tick_queue_delay,
             ),
         ] {
-            let _ = writeln!(output, "# TYPE {metric} gauge");
-            for (quantile, value) in [
-                ("0.5", latency.p50_us),
-                ("0.9", latency.p90_us),
-                ("0.95", latency.p95_us),
-                ("0.99", latency.p99_us),
-                ("0.999", latency.p999_us),
-            ] {
-                let _ = writeln!(output, "{metric}{{quantile=\"{quantile}\"}} {value}");
-            }
-            let _ = writeln!(output, "{metric}{{quantile=\"max\"}} {}", latency.max_us);
+            rnet_observe::metric_latencies(&mut output, metric, &[("", latency)]);
         }
-        let _ = writeln!(
-            output,
-            "# TYPE rnet_game_scheduled_queue_delay_samples_total counter\nrnet_game_scheduled_queue_delay_samples_total {}",
-            scheduled.queue_delay.sample_count
+        rnet_observe::metric_scalar(
+            &mut output,
+            "rnet_game_scheduled_queue_delay_samples_total",
+            "counter",
+            scheduled.queue_delay.sample_count,
         );
-        let _ = writeln!(
-            output,
-            "# TYPE rnet_game_scheduled_tick_queue_delay_samples_total counter\nrnet_game_scheduled_tick_queue_delay_samples_total {}",
-            scheduled.tick_queue_delay.sample_count
+        rnet_observe::metric_scalar(
+            &mut output,
+            "rnet_game_scheduled_tick_queue_delay_samples_total",
+            "counter",
+            scheduled.tick_queue_delay.sample_count,
         );
         let range = self.range_buffer_snapshot();
         for (name, value) in [
@@ -409,7 +396,7 @@ impl GameRuntime {
                 range.runtime_admission_rejected,
             ),
         ] {
-            let _ = writeln!(output, "# TYPE {name} counter\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "counter", value);
         }
         for (name, value) in [
             (
@@ -434,7 +421,7 @@ impl GameRuntime {
                 range.max_buffered_bytes,
             ),
         ] {
-            let _ = writeln!(output, "# TYPE {name} gauge\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "gauge", value);
         }
         let resume = self.resume_metrics_snapshot();
         for (name, value) in [
@@ -463,25 +450,27 @@ impl GameRuntime {
                 resume.sessions_resumed,
             ),
         ] {
-            let _ = writeln!(output, "# TYPE {name} counter\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "counter", value);
         }
-        let _ = writeln!(
-            output,
-            "# TYPE rnet_game_resume_outstanding_tickets gauge\nrnet_game_resume_outstanding_tickets {}",
-            resume.outstanding_tickets
+        rnet_observe::metric_scalar(
+            &mut output,
+            "rnet_game_resume_outstanding_tickets",
+            "gauge",
+            resume.outstanding_tickets,
         );
         let logger = self.game_logger_snapshot();
-        let _ = writeln!(
-            output,
-            "# TYPE rnet_game_logger_enabled gauge\nrnet_game_logger_enabled {}",
-            u8::from(logger.is_some())
+        rnet_observe::metric_scalar(
+            &mut output,
+            "rnet_game_logger_enabled",
+            "gauge",
+            u8::from(logger.is_some()),
         );
         let logger = logger.unwrap_or_default();
         for (name, value) in [
             ("rnet_game_logger_dropped_total", logger.dropped),
             ("rnet_game_logger_sink_panics_total", logger.sink_panics),
         ] {
-            let _ = writeln!(output, "# TYPE {name} counter\n{name} {value}");
+            rnet_observe::metric_scalar(&mut output, name, "counter", value);
         }
         output
     }
@@ -490,13 +479,22 @@ impl GameRuntime {
     /// Each entry identifies its transport latency kind. Values are microseconds; percentiles
     /// are histogram estimates, not exact sorted samples. Zero samples means unavailable.
     pub fn latency_snapshot(&self) -> [LatencyMetricSnapshot; LATENCY_KIND_COUNT] {
-        self.network.latency_snapshot()
+        let mut snapshots = self.network.latency_snapshot();
+        if let Some(logger) = self.diagnostics.logger.as_ref() {
+            snapshots[LatencyKind::LoggerCallback as usize - 1].latency = logger.callback_latency();
+        }
+        snapshots
     }
 
     /// Consumes each transport latency kind's interval window for periodic telemetry.
     /// Cumulative summaries stay intact. Coordinate readers: another drain starts a new window.
     /// Individual counters rotate atomically, but the full array is not an atomic I/O snapshot.
     pub fn drain_latency_window(&self) -> [LatencyMetricSnapshot; LATENCY_KIND_COUNT] {
-        self.network.drain_latency_window()
+        let mut snapshots = self.network.drain_latency_window();
+        if let Some(logger) = self.diagnostics.logger.as_ref() {
+            snapshots[LatencyKind::LoggerCallback as usize - 1].latency =
+                logger.drain_callback_latency_window();
+        }
+        snapshots
     }
 }

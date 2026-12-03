@@ -107,3 +107,13 @@ Repeat with production-sized connection counts and the application consumer. Add
 ## Remaining external assurance
 
 The repository test suite is not a formal cryptographic certification or an independent audit of `snow`, `ring`, KCP, the complete protocol integration, key management, or the deployment environment. High-value deployments require an independent security review and incident-response exercise before exposure.
+
+### Control capacity under send backpressure
+
+Application sends cannot use the independent 64-slot internal-control lane per TCP session or
+datagram endpoint. Internal controls may exceed the configured application byte ceiling by at
+most 4 KiB per session and 64 KiB runtime-wide; queued-byte gauges and peaks include these bytes.
+Both pickup and deferred datagram service give ready business data a turn after at most eight
+controls. Controls remain bounded and may return WouldBlock if their own reserve is exhausted;
+heartbeat replies retain a coalesced retry. A security transition still gates sends, and data
+already in a TCP socket or KCP reliable stream cannot be bypassed or recalled.

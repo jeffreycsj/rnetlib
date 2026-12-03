@@ -27,17 +27,16 @@ impl<T> HandleTable<T> {
         }
     }
 
-    /// Counts live entries by scanning allocated slots; cost includes previously removed slots.
+    /// Counts live entries in constant time, including after slot reuse.
     pub fn len(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| slot.value.is_some())
-            .count()
+        // Every vacant slot is in free exactly once; rejected removals do not
+        // modify the free list, so no separate counter can drift from ownership.
+        self.slots.len() - self.free.len()
     }
 
-    /// Checks for live entries; may scan all allocated slots.
+    /// Checks for live entries in constant time.
     pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(|slot| slot.value.is_none())
+        self.len() == 0
     }
 
     /// Takes ownership of `value` and returns its table-local handle, reusing a free slot if possible.

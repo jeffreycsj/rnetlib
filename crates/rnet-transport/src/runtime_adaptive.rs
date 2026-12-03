@@ -7,6 +7,7 @@ use crate::metrics::LatencyKind;
 use crate::runtime::NetworkRuntime;
 use crate::state::SessionTarget;
 use crate::tcp_socket::{configure_std_tcp, connect_tcp};
+use crate::PreparedEndpoint;
 use rnet_core::{ErrorCode, Handle, Result, RnetError, Transport};
 use rnet_security::Keypair;
 use std::sync::Arc;
@@ -20,7 +21,8 @@ impl NetworkRuntime {
         config: EndpointConfig,
         security: EndpointSecurity,
     ) -> Result<Handle> {
-        self.open_adaptive_datagram_candidates(config, security, Vec::new())
+        self.open_adaptive_datagram_candidates(config, security, Vec::new())?
+            .start()
     }
 
     pub(crate) fn open_adaptive_datagram_candidates(
@@ -28,7 +30,7 @@ impl NetworkRuntime {
         config: EndpointConfig,
         security: EndpointSecurity,
         remote_candidates: Vec<std::net::SocketAddr>,
-    ) -> Result<Handle> {
+    ) -> Result<PreparedEndpoint<'_>> {
         let bind_addr = config.bind_addr.ok_or_else(|| {
             RnetError::new(
                 ErrorCode::InvalidArgument,
@@ -37,7 +39,8 @@ impl NetworkRuntime {
         })?;
         let socket = Arc::new(self.runtime.block_on(UdpSocket::bind(bind_addr))?);
         let endpoint = self.insert_endpoint(socket.local_addr()?, config.transport)?;
-        let (sender, receiver) = mpsc::channel(self.shared.config.write_queue_capacity);
+        let (sender, receiver) =
+            crate::outbound_queue::channel(self.shared.config.write_queue_capacity);
         let (cleanup_sender, cleanup_receiver) = mpsc::unbounded_channel();
         let initial_session = if matches!(security, EndpointSecurity::AdaptiveClient { .. }) {
             let peer = config.remote_addr.ok_or_else(|| {
@@ -70,13 +73,6 @@ impl NetworkRuntime {
         } else {
             None
         };
-        if let Err(error) = self.push_endpoint_opened(endpoint) {
-            if let Some(session) = initial_session {
-                self.discard_session(session);
-            }
-            self.discard_endpoint(endpoint);
-            return Err(error);
-        }
         let shared = Arc::clone(&self.shared);
         let client_security = shared.client_security.clone();
         let transport = config.transport;
@@ -113,8 +109,7 @@ impl NetworkRuntime {
             .await;
         });
         self.set_endpoint_abort(endpoint, task.abort_handle())?;
-        let _ = start.send(());
-        Ok(endpoint)
+        Ok(PreparedEndpoint::new(self, endpoint, start))
     }
 
     pub(crate) fn open_adaptive_tcp_listener(
@@ -157,7 +152,8 @@ impl NetworkRuntime {
             config,
             join_payload,
             self.shared.config.connect_timeout,
-        )
+        )?
+        .start()
     }
 
     pub(crate) fn open_adaptive_tcp_client_with_timeout(
@@ -165,7 +161,7 @@ impl NetworkRuntime {
         config: EndpointConfig,
         join_payload: Vec<u8>,
         connect_timeout: std::time::Duration,
-    ) -> Result<Handle> {
+    ) -> Result<PreparedEndpoint<'_>> {
         let client_security = self.shared.client_security.clone().ok_or_else(|| {
             RnetError::new(
                 ErrorCode::InvalidState,
@@ -190,7 +186,8 @@ impl NetworkRuntime {
             .latencies
             .record(LatencyKind::Connect, connect_started.elapsed());
         let endpoint = self.insert_endpoint(stream.local_addr()?, config.transport)?;
-        let (sender, receiver) = mpsc::channel(self.shared.config.write_queue_capacity);
+        let (sender, receiver) =
+            crate::outbound_queue::channel(self.shared.config.write_queue_capacity);
         let session =
             match self.insert_pending_session(endpoint, SessionTarget::Tcp(sender), None, true) {
                 Ok(session) => session,
@@ -199,11 +196,6 @@ impl NetworkRuntime {
                     return Err(error);
                 }
             };
-        if let Err(error) = self.push_endpoint_opened(endpoint) {
-            self.discard_session(session);
-            self.discard_endpoint(endpoint);
-            return Err(error);
-        }
         let shared = Arc::clone(&self.shared);
         let (start, ready) = oneshot::channel();
         let task = self.runtime.spawn(async move {
@@ -223,7 +215,6 @@ impl NetworkRuntime {
             .await;
         });
         self.set_endpoint_abort(endpoint, task.abort_handle())?;
-        let _ = start.send(());
-        Ok(endpoint)
+        Ok(PreparedEndpoint::new(self, endpoint, start))
     }
 }

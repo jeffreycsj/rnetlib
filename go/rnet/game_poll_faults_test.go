@@ -37,3 +37,25 @@ func TestGamePollFailureReleasesOnlyExportedPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestGamePollReleaseErrorDiscardsBatchAndReleasesRemainingTokens(t *testing.T) {
+	r, err := NewGameRuntime(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cleanupGamePollFailure(r); _ = r.Close() }()
+	armGameReleaseFailure(r)
+	events, got := r.Poll(3, 0)
+	if got == nil {
+		t.Fatal("release failure was hidden")
+	}
+	if events != nil {
+		t.Error("failed batch returned dispatchable events")
+	}
+	if releaseUnexportedGameBuffer(r) != 0 {
+		t.Fatal("unexported token released")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("release failure leaked later tokens: %v", err)
+	}
+}

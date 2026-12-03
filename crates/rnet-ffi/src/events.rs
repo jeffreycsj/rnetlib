@@ -40,28 +40,7 @@ pub unsafe extern "C" fn rnet_poll_events(
         let polled = entry
             .network
             .poll_events(capacity, Duration::from_millis(u64::from(timeout_ms)));
-        for (index, event) in polled.iter().enumerate() {
-            log_event(&entry, runtime, event);
-            // Buffer tokens keep data alive until explicitly released by the caller.
-            let view = if event.data.is_empty() {
-                None
-            } else {
-                Some(entry.buffers.insert(event.data.clone()))
-            };
-            let output = RnetEvent {
-                struct_size: size_of::<RnetEvent>() as u32,
-                event_type: event.event_type as u32,
-                endpoint: event.endpoint,
-                session: event.session,
-                correlation_id: event.correlation_id,
-                data: view.map_or(std::ptr::null(), |buffer| buffer.ptr),
-                data_len: view.map_or(0, |buffer| buffer.len),
-                buffer_token: view.map_or(0, |buffer| buffer.token),
-                status: event.status as i32,
-            };
-            unsafe { events.add(index).write(output) };
-        }
-        unsafe { out_count.write(polled.len()) };
+        unsafe { export_events(&entry, runtime, polled, events, out_count) };
         Ok(())
     })
 }
@@ -73,3 +52,40 @@ pub unsafe extern "C" fn rnet_poll_events(
 pub extern "C" fn rnet_buffer_release(runtime: u64, buffer_token: u64) -> i32 {
     ffi_status(|| runtime_entry(runtime)?.buffers.release(buffer_token))
 }
+
+// Publish each complete output as an ownership transfer. The caller owns only
+// the reported prefix, including when a later export unwinds at the FFI boundary.
+unsafe fn export_events(
+    entry: &crate::registry::RuntimeEntry,
+    runtime: u64,
+    polled: impl IntoIterator<Item = rnet_core::Event>,
+    events: *mut RnetEvent,
+    out_count: *mut usize,
+) {
+    for (index, event) in polled.into_iter().enumerate() {
+        log_event(entry, runtime, &event);
+        // Buffer tokens keep data alive until explicitly released by the caller.
+        let view = if event.data.is_empty() {
+            None
+        } else {
+            Some(entry.buffers.insert(event.data))
+        };
+        let output = RnetEvent {
+            struct_size: size_of::<RnetEvent>() as u32,
+            event_type: event.event_type as u32,
+            endpoint: event.endpoint,
+            session: event.session,
+            correlation_id: event.correlation_id,
+            data: view.map_or(std::ptr::null(), |buffer| buffer.ptr),
+            data_len: view.map_or(0, |buffer| buffer.len),
+            buffer_token: view.map_or(0, |buffer| buffer.token),
+            status: event.status as i32,
+        };
+        unsafe { events.add(index).write(output) };
+        unsafe { out_count.write(index + 1) };
+    }
+}
+
+#[cfg(test)]
+#[path = "events_tests.rs"]
+mod tests;

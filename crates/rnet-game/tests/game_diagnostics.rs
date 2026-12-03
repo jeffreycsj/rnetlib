@@ -118,8 +118,33 @@ fn verify_auth_diagnostics(range: bool, transport: Transport) {
     assert_eq!(logger.dropped, 0);
     assert_eq!(logger.sink_panics, 0);
     assert!(runtime.game_logger_callback_latency().unwrap().sample_count >= 2);
+    let callback = |samples: [rnet_transport::LatencyMetricSnapshot;
+                        rnet_transport::LATENCY_KIND_COUNT]| {
+        samples
+            .into_iter()
+            .find(|metric| metric.kind == rnet_transport::LatencyKind::LoggerCallback)
+            .unwrap()
+            .latency
+    };
+    let before = callback(runtime.latency_snapshot());
+    assert!(
+        before.sample_count >= 2,
+        "public latency snapshot omitted game logger samples"
+    );
+    assert!(callback(runtime.drain_latency_window()).sample_count >= 2);
+    assert!(callback(runtime.latency_snapshot()).sample_count >= before.sample_count);
+
     let prometheus = runtime.prometheus_snapshot();
     assert!(prometheus.contains("rnet_game_logger_enabled 1"));
+    let callback_count = prometheus
+        .lines()
+        .find_map(|line| line.strip_prefix("rnet_latency_samples_total{kind=\"8\"} "))
+        .unwrap();
+    assert!(
+        callback_count.parse::<u64>().unwrap() >= 2,
+        "Prometheus omitted real game logger samples"
+    );
+
     assert!(prometheus.contains("rnet_game_logger_dropped_total 0"));
     assert!(prometheus.contains("rnet_game_logger_sink_panics_total 0"));
     runtime.stop(Duration::ZERO).unwrap();

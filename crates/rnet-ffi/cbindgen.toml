@@ -43,9 +43,11 @@ parse_deps = false
 
 [export]
 exclude = ["RnetEventType"]
-include = ["RnetLogFn", "RnetPeerVerifyFn", "RnetSliceT", "RnetLoggerT", "RnetConfigT", "RnetClientSecurityT", "RnetServerConfigT", "RnetClientConfigT", "RnetKeypairT", "RnetSendOptionsT", "RnetEventT", "RnetMetricsT", "RnetLatencyMetricT", "RnetGameConfigT", "RnetGameServerConfigT", "RnetGameClientConfigT", "RnetGameEventT", "RnetGameSendOptionsT", "RnetGameQualityT", "RnetGameClockSyncT", "RnetGameMetricsT", "RnetGameRealtimeQueueT", "RnetGameScheduledQueueT", "RnetGameRangeBufferT", "RnetGameTransportLatestT", "RnetGameBufferT", "RnetRuntime", "RnetEndpoint", "RnetSession"]
+include = ["RnetGameQualityPolicyT", "RnetLogFn", "RnetPeerVerifyFn", "RnetSliceT", "RnetLoggerT", "RnetConfigT", "RnetClientSecurityT", "RnetServerConfigT", "RnetClientConfigT", "RnetKeypairT", "RnetSendOptionsT", "RnetEventT", "RnetMetricsT", "RnetLatencyMetricT", "RnetGameConfigT", "RnetGameServerConfigT", "RnetGameClientConfigT", "RnetGameEventT", "RnetGameSendOptionsT", "RnetGameQualityT", "RnetGameClockSyncT", "RnetGameMetricsT", "RnetGameRealtimeQueueT", "RnetGameScheduledQueueT", "RnetGameRangeBufferT", "RnetGameTransportLatestT", "RnetGameBufferT", "RnetRuntime", "RnetEndpoint", "RnetSession"]
 
 [export.rename]
+RnetGameQualityPolicy = "rnet_game_quality_policy"
+RnetGameQualityPolicyT = "rnet_game_quality_policy_t"
 RnetClientConfig = "rnet_client_config"
 RnetClientConfigT = "rnet_client_config_t"
 RnetClientSecurity = "rnet_client_security"

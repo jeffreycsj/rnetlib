@@ -25,7 +25,8 @@ fn full_public_backlog_still_drives_heartbeat_and_negotiation_deadlines() {
         .lock()
         .unwrap()
         .insert(42, tracker);
-    runtime.range.lock().unwrap().sessions.insert(
+    runtime.heartbeat_due.lock().unwrap().set(42, Some(old));
+    runtime.range.lock().unwrap().insert_session(
         43,
         RangeSession {
             endpoint: 1,
@@ -111,8 +112,9 @@ fn zero_capacity_poll_bounds_payload_bytes_and_draining_restores_delivery() {
     let key = Keypair::generate().unwrap();
     let mut config = GameRuntimeConfig::production()
         .with_heartbeat(Duration::from_secs(60), Duration::from_secs(180));
-    config.network.event_queue_capacity = 16;
+    config.network.event_queue_capacity = 2;
     config.network.max_event_bytes = 256;
+    config.scheduled_queue.max_queued_messages = 1;
     let runtime = GameRuntime::new_with_client_security(
         config,
         ClientSecurity::pinned(Keypair::generate().unwrap(), key.public.clone()),
@@ -127,6 +129,8 @@ fn zero_capacity_poll_bounds_payload_bytes_and_draining_restores_delivery() {
             protocol: GameProtocol::new(124, 1, 1),
         })
         .unwrap();
+    // Free startup/listener notifications before admitting another endpoint.
+    runtime.poll(16, Duration::ZERO);
     runtime
         .connect(GameClientConfig {
             transport: Transport::Tcp,
@@ -172,19 +176,38 @@ fn zero_capacity_poll_bounds_payload_bytes_and_draining_restores_delivery() {
             "three 100-byte messages must not fit a 256-byte staging budget"
         );
     }
+    assert_eq!(runtime.range.lock().unwrap().completed_len_for_test(), 2);
+    runtime.send(sessions[0], &[3; 100]).unwrap();
+    assert_eq!(
+        runtime.send(sessions[0], b"retry").unwrap_err().code(),
+        ErrorCode::WouldBlock
+    );
+    assert_eq!(runtime.flush_scheduled(1), 1);
+    for _ in 0..4 {
+        runtime.poll(0, Duration::ZERO);
+    }
+    // A recovery hint must survive a full public backlog instead of being consumed
+    // while there is nowhere to publish it. Draining also preserves payload FIFO.
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut received = Vec::new();
-    while received.len() < 3 {
+    let mut writable = 0;
+    while received.len() < 4 || writable == 0 {
         assert!(
             Instant::now() < deadline,
             "draining did not release backpressure"
         );
         for event in runtime.poll(1, Duration::from_millis(5)) {
-            if let GameEvent::Message(message) = event {
-                received.push(message.payload);
+            match event {
+                GameEvent::Message(message) => received.push(message.payload),
+                GameEvent::Writable { session, .. } => {
+                    assert_eq!(session, sessions[0]);
+                    writable += 1;
+                }
+                _ => {}
             }
         }
     }
+    assert_eq!(writable, 1);
     for (index, payload) in received.iter().enumerate() {
         assert_eq!(payload.as_ref(), &[index as u8; 100]);
     }

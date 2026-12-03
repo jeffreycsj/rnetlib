@@ -1,6 +1,6 @@
 use super::*;
 use crate::envelope::{encode_control, ControlKind};
-use crate::{GameProtocol, GameServerConfig};
+use crate::{GameClientConfig, GameProtocol, GameServerConfig};
 use rnet_core::Transport;
 use rnet_security::Keypair;
 
@@ -37,6 +37,7 @@ fn queued_public_events_do_not_starve_expired_heartbeat_checks() {
         .lock()
         .expect("trackers")
         .insert(42, tracker);
+    runtime.heartbeat_due.lock().unwrap().set(42, Some(old));
 
     assert!(matches!(
         runtime.poll(1, Duration::ZERO).as_slice(),
@@ -64,6 +65,7 @@ fn zero_capacity_poll_still_advances_heartbeat_timeouts() {
         .lock()
         .expect("trackers")
         .insert(42, tracker);
+    runtime.heartbeat_due.lock().unwrap().set(42, Some(old));
 
     assert!(runtime.poll(0, Duration::from_secs(1)).is_empty());
     assert_eq!(runtime.heartbeat_metrics_snapshot().timeouts, 1);
@@ -713,4 +715,53 @@ fn invalid_stop_deadline_does_not_close_game_send_admission() {
     assert!(!runtime.admission.is_stopping());
 
     runtime.stop(Duration::ZERO).expect("valid stop");
+}
+
+#[test]
+fn transport_open_without_game_ready_does_not_start_game_timers() {
+    let key = Keypair::generate().unwrap();
+    let raw_server =
+        rnet_transport::NetworkRuntime::new(rnet_transport::RuntimeConfig::default()).unwrap();
+    let endpoint = raw_server
+        .listen(rnet_transport::ServerConfig {
+            transport: Transport::Tcp,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            local_key: key.clone(),
+            initial_security: SecurityMode::Encrypted,
+        })
+        .unwrap();
+    let client = GameRuntime::new_with_client_security(
+        GameRuntimeConfig::production()
+            .with_heartbeat(Duration::from_millis(20), Duration::from_millis(400)),
+        ClientSecurity::pinned(Keypair::generate().unwrap(), key.public.clone()),
+    )
+    .unwrap();
+    client
+        .connect(crate::GameClientConfig {
+            transport: Transport::Tcp,
+            bind_addr: None,
+            remote_addr: raw_server.endpoint_local_addr(endpoint).unwrap(),
+            join_ticket: vec![],
+            protocol: GameProtocol::new(88, 1, 1),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while client.network.metrics_snapshot().established_sessions == 0 && Instant::now() < deadline {
+        for event in raw_server.poll_events(32, Duration::from_millis(2)) {
+            if event.event_type == EventType::AuthRequest {
+                raw_server.auth_decide(event.session, true).unwrap();
+            }
+        }
+        client.poll(32, Duration::ZERO);
+    }
+    assert!(client.network.metrics_snapshot().established_sessions > 0);
+    // This server deliberately withholds SELECT. Transport opening alone must
+    // neither send game probes nor arm an earlier game-heartbeat timeout.
+    let until = Instant::now() + Duration::from_millis(90);
+    while Instant::now() < until {
+        client.poll(32, Duration::from_millis(5));
+    }
+    assert_eq!(client.clock_sync_metrics_snapshot().probes_sent, 0);
+    assert_eq!(client.heartbeat_metrics_snapshot().probes_sent, 0);
+    assert!(client.heartbeat_trackers.lock().unwrap().is_empty());
 }

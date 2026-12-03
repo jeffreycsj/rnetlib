@@ -1,4 +1,4 @@
-"""Keep the cryptographic fork a manifest-only change to a pinned release."""
+"""Keep the cryptographic fork within the exact reviewed manifest/source changes."""
 import importlib.util
 from pathlib import Path
 import shutil
@@ -19,7 +19,7 @@ class SnowSourceTests(unittest.TestCase):
         self.module.verify(ROOT / 'vendor/rnet-snow')
 
     def test_source_manifest_identity_license_and_inventory_changes_are_rejected(self):
-        changes = ['src/lib.rs', 'build.rs', 'Cargo.toml', 'Cargo.toml.upstream',
+        changes = ['src/resolvers/default.rs', 'src/lib.rs', 'build.rs', 'Cargo.toml', 'Cargo.toml.upstream',
                    'upstream-manifest.json', 'upstream.Cargo.lock', 'DALEK-LICENSE', 'src/unreviewed.rs']
         for relative in changes:
             with self.subTest(path=relative), tempfile.TemporaryDirectory() as directory:
@@ -36,3 +36,11 @@ class SnowSourceTests(unittest.TestCase):
                 if symlink:
                     external = Path(directory) / 'external.rs'; external.write_bytes(original); source.symlink_to(external)
                 with self.assertRaises(ValueError): self.module.verify(fork)
+
+    def test_removing_the_contributory_dh_check_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fork = Path(directory) / 'snow'
+            shutil.copytree(ROOT / 'vendor/rnet-snow', fork)
+            source = fork / 'src/resolvers/default.rs'
+            source.write_text(source.read_text().replace('return Err(Error::Dh);', 'return Ok(());'))
+            with self.assertRaises(ValueError): self.module.verify(fork)

@@ -68,7 +68,7 @@ int main() {
         options.correlation_id = 0x1122334455667788ULL;
         options.priority = rnet::GamePriority::High;
         options.expiry_ms = 1000;
-        runtime.send(event.session, std::string("cpp-opaque"), options);
+        runtime.send(event.session, "cpp-opaque", 10, options);
       } else if (event.type == RNET_GAME_MESSAGE) {
         if (event.session != server_session)
           return 3;
@@ -86,7 +86,7 @@ int main() {
               scheduled.tick_queue_delay_samples == 0)
             return 10;
           runtime.send_latest_with_tick(client_session, 7, std::vector<uint8_t>{'o', 'l', 'd'}, UINT32_MAX);
-          runtime.send_latest_with_tick(client_session, 7, std::string("cpp-latest"), 0);
+          runtime.send_latest_with_tick(client_session, 7, "cpp-latest", 10, 0);
           const rnet::GameRealtimeQueue queue = runtime.realtime_queue_snapshot();
           if (queue.queued_messages != 1 || queue.queued_bytes == 0)
             return 8;
@@ -100,7 +100,7 @@ int main() {
             return 3;
           second_received = true;
           runtime.send_latest_with_tick(client_session, 7, std::string("stale"), 17);
-          runtime.send_latest(client_session, 7, std::string("cpp-no-tick"));
+          runtime.send_latest(client_session, 7, "cpp-no-tick", 11);
           continue;
         }
         if (plain_received || payload != "cpp-no-tick" || event.has_tick)

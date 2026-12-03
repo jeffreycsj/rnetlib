@@ -99,7 +99,7 @@ internal static class GameExample {
                 }
             }
             // Send only acknowledges local admission. Retry after polls even without
-            // Writable: that event alone does not represent game scheduler capacity.
+            // Writable: that recovery hint does not reserve capacity.
             if (serverSession != 0 && serverPending.Flush(deadline, p => server.Send(serverSession, p))) report.Blocked++;
             if (clientSession != 0 && clientPending.Flush(deadline, p => client.Send(clientSession, p))) report.Blocked++;
         }

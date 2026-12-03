@@ -132,6 +132,9 @@ fn range_game_c_abi_selects_highest_common_business_version() {
         RNET_OK
     );
     let client = RnetGameClientConfig {
+        bind_host: slice(b"127.0.0.1"),
+        bind_port: 0,
+        reserved4: 0,
         struct_size: size_of::<RnetGameClientConfig>() as u32,
         abi_version: RNET_ABI_VERSION,
         transport: RNET_TRANSPORT_TCP,
@@ -502,6 +505,9 @@ fn game_c_api_waits_for_authorization_and_sends_opaque_payload() {
         RNET_OK
     );
     let client = RnetGameClientConfig {
+        bind_host: slice(b"127.0.0.1"),
+        bind_port: 0,
+        reserved4: 0,
         struct_size: size_of::<RnetGameClientConfig>() as u32,
         abi_version: RNET_ABI_VERSION,
         transport: RNET_TRANSPORT_TCP,

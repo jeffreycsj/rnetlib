@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 fn message(session: u64, priority: GamePriority, payload: &[u8]) -> ScheduledMessage {
     ScheduledMessage {
+        require_encryption: false,
         session,
         payload: Bytes::copy_from_slice(payload),
         sequence: None,
@@ -145,4 +146,35 @@ fn one_busy_session_cannot_starve_another_at_the_same_priority() {
 
     assert_eq!(first.session, 1);
     assert_eq!(second.session, 2);
+}
+
+#[test]
+fn blocked_head_keeps_per_session_fifo_while_other_sessions_progress() {
+    let mut q = ScheduledQueue::from_config(ScheduledQueueConfig::default()).unwrap();
+    q.enqueue(message(1, GamePriority::Normal, b"first"))
+        .unwrap();
+    q.enqueue(message(1, GamePriority::Normal, b"second"))
+        .unwrap();
+    q.enqueue(message(2, GamePriority::Normal, b"other"))
+        .unwrap();
+    let first = q.pop_next(Instant::now()).unwrap();
+    assert_eq!(first.payload, b"first"[..]);
+    q.requeue(first);
+    let mut own = Vec::new();
+    let mut other = false;
+    for _ in 0..3 {
+        let m = q.pop_next(Instant::now()).unwrap();
+        if m.session == 1 {
+            own.push(m.payload.clone());
+        } else {
+            other = true;
+        }
+        q.record_forwarded(&m);
+    }
+    assert!(other);
+    assert_eq!(
+        own,
+        vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+    );
+    assert_eq!(q.snapshot().queued_bytes, 0);
 }

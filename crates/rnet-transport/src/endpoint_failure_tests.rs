@@ -1,10 +1,10 @@
 use super::fail_endpoint;
+use crate::outbound_queue as mpsc;
 use crate::state::SessionTarget;
 use crate::{NetworkRuntime, RuntimeConfig};
 use rnet_core::{ErrorCode, EventType, RnetError, Transport};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 #[test]
 fn fatal_endpoint_failure_preserves_other_endpoints_live_send_route() {

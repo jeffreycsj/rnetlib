@@ -28,11 +28,11 @@
       "name": "transport kinds do not borrow samples and microseconds are not milliseconds",
       "interval": "1m",
       "input_series": [
-        {"series": "rnet_latency_us{job=\"rnet-game\",instance=\"a\",kind=\"4\",quantile=\"0.99\"}", "values": "100000+0x8"},
+        {"series": "rnet_latency_seconds{job=\"rnet-game\",instance=\"a\",kind=\"4\",quantile=\"0.99\"}", "values": "0.1+0x8"},
         {"series": "rnet_latency_samples_total{job=\"rnet-game\",instance=\"a\",kind=\"4\"}", "values": "0+0x8"},
-        {"series": "rnet_latency_us{job=\"rnet-game\",instance=\"a\",kind=\"5\",quantile=\"0.99\"}", "values": "100+0x8"},
+        {"series": "rnet_latency_seconds{job=\"rnet-game\",instance=\"a\",kind=\"5\",quantile=\"0.99\"}", "values": "0.0001+0x8"},
         {"series": "rnet_latency_samples_total{job=\"rnet-game\",instance=\"a\",kind=\"5\"}", "values": "0+10x8"},
-        {"series": "rnet_latency_us{job=\"rnet-game\",instance=\"a\",kind=\"7\",quantile=\"0.99\"}", "values": "100000+0x8"},
+        {"series": "rnet_latency_seconds{job=\"rnet-game\",instance=\"a\",kind=\"7\",quantile=\"0.99\"}", "values": "0.1+0x8"},
         {"series": "rnet_latency_samples_total{job=\"rnet-game\",instance=\"a\",kind=\"7\"}", "values": "0+10x8"}
       ],
       "alert_rule_test": [

@@ -125,3 +125,55 @@ fn callback_latency_is_measured_without_blocking_producers() {
     assert_eq!(logger.drain_callback_latency_window().sample_count, 0);
     assert_eq!(logger.callback_latency().sample_count, 1);
 }
+
+#[test]
+fn error_backlog_drains_without_waiting_for_normal_records() {
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (open_tx, open_rx) = std::sync::mpsc::sync_channel(1);
+    let open_rx = Mutex::new(open_rx);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut logger = BoundedLogger::new(
+        LoggerConfig {
+            normal_capacity: 4,
+            error_capacity: 512,
+        },
+        move |entry| {
+            if entry.message == "gate" {
+                started_tx.send(()).unwrap();
+                open_rx.lock().unwrap().recv().unwrap();
+            } else {
+                done_tx.send(entry.message).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert!(logger.log(record(LogLevel::Info, "gate")));
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    for _ in 0..512 {
+        assert!(logger.log(record(LogLevel::Error, "error")));
+    }
+    assert!(logger.log(record(LogLevel::Info, "normal")));
+    open_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut delivered = Vec::new();
+    while delivered.len() < 513 {
+        match done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(message) => delivered.push(message),
+            Err(_) => break,
+        }
+    }
+    logger.shutdown();
+    assert_eq!(
+        delivered.len(),
+        513,
+        "error-only backlog was artificially throttled"
+    );
+    assert!(
+        delivered
+            .iter()
+            .position(|message| message == "normal")
+            .unwrap()
+            < 3,
+        "reserved error capacity must not starve normal logs"
+    );
+}

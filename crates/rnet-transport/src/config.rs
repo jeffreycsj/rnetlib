@@ -101,6 +101,7 @@ pub struct RuntimeConfig {
     /// Runtime-wide queued event count limit; lifecycle events may evict data/control events.
     pub event_queue_capacity: usize,
     /// Bounded outgoing channel slots: per TCP session, shared per UDP/KCP endpoint.
+    /// Internal game controls have an additional independent 64-slot lane.
     pub write_queue_capacity: usize,
     /// Maximum application frame body in bytes, in `1..=u32::MAX`; excludes framing.
     /// Join credentials have the additional 60 KiB ceiling, and UDP must fit one datagram.
@@ -111,10 +112,12 @@ pub struct RuntimeConfig {
     pub max_datagram_size: usize,
     /// Maximum bytes retained by the application event queue.
     pub max_event_bytes: usize,
-    /// Maximum reserved outgoing frame/control bytes across the runtime, including worker-held
-    /// reservations; excludes socket buffers and KCP's separately bounded unacknowledged data.
+    /// Application send-byte ceiling, including worker-held reservations. Internal game controls
+    /// may use up to 64 KiB additional runtime headroom; metrics include that headroom usage.
+    /// Excludes socket buffers and KCP's separately bounded unacknowledged data.
     pub max_runtime_queued_bytes: usize,
-    /// Per-session outgoing reservation cap in bytes; cannot exceed `max_runtime_queued_bytes`.
+    /// Per-session application send-byte ceiling, at most `max_runtime_queued_bytes`.
+    /// Internal game controls may use up to 4 KiB additional headroom within the runtime cap.
     pub max_session_queued_bytes: usize,
     /// Server-side plaintext permission and automatic rekey triggers; clients follow the server.
     pub security_policy: SecurityPolicy,
@@ -144,6 +147,14 @@ pub struct RuntimeConfig {
     pub dns_timeout: Duration,
     /// Disables Nagle's algorithm for latency-sensitive TCP messages.
     pub tcp_nodelay: bool,
+    /// Maximum elapsed time for one complete TCP record write, including handshake/control
+    /// traffic. Partial progress does not extend it; expiry closes the stream, never retries
+    /// a partial record. Positive, default 5 seconds. Local close cancels independently.
+    pub tcp_write_timeout: Duration,
+    /// Established TCP inactivity limit, refreshed by a complete accepted record or completed
+    /// business/control write. Partial reads do not refresh it. Positive, default 120 seconds;
+    /// this is resource reclamation, not a substitute for authenticated game heartbeats.
+    pub tcp_idle_timeout: Duration,
     /// Requested kernel TCP send-buffer size; `None` preserves the operating-system default.
     pub tcp_send_buffer_bytes: Option<usize>,
     /// Requested kernel TCP receive-buffer size; `None` preserves the operating-system default.
@@ -178,6 +189,8 @@ impl Default for RuntimeConfig {
             connect_timeout: Duration::from_secs(5),
             dns_timeout: Duration::from_secs(5),
             tcp_nodelay: true,
+            tcp_write_timeout: Duration::from_secs(5),
+            tcp_idle_timeout: Duration::from_secs(120),
             tcp_send_buffer_bytes: None,
             tcp_recv_buffer_bytes: None,
             datagram_idle_timeout: Duration::from_secs(120),
@@ -217,6 +230,10 @@ impl RuntimeConfig {
             || now.checked_add(self.connect_timeout).is_none()
             || self.dns_timeout.is_zero()
             || now.checked_add(self.dns_timeout).is_none()
+            || self.tcp_write_timeout.is_zero()
+            || now.checked_add(self.tcp_write_timeout).is_none()
+            || self.tcp_idle_timeout.is_zero()
+            || now.checked_add(self.tcp_idle_timeout).is_none()
             || self.tcp_send_buffer_bytes == Some(0)
             || self.tcp_recv_buffer_bytes == Some(0)
             || self.datagram_idle_timeout.is_zero()
@@ -298,6 +315,9 @@ impl std::fmt::Debug for ClientConfig {
 /// Client configuration for a DNS host name or textual IP address.
 #[derive(Clone)]
 pub struct HostClientConfig {
+    /// Optional local numeric address; port zero requests an ephemeral port. Resolution
+    /// only tries matching IP families; an explicit bind is never silently replaced.
+    pub bind_addr: Option<SocketAddr>,
     /// TCP, UDP, or KCP; fixed for the endpoint and must match the listener.
     pub transport: Transport,
     /// Nonempty DNS name or textual IP, not a URL with scheme/path or an embedded port.
@@ -312,6 +332,7 @@ impl std::fmt::Debug for HostClientConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("HostClientConfig")
+            .field("bind_addr", &self.bind_addr)
             .field("transport", &self.transport)
             .field("host", &self.host)
             .field("port", &self.port)

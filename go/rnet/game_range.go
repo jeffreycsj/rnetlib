@@ -55,6 +55,11 @@ func (config GameServerConfig) GoString() string { return config.String() }
 // GameClientConfig selects a remote endpoint and protected join metadata.
 // Connect copies it; encryption follows the server, not a client preference.
 type GameClientConfig struct {
+	// BindHost optional numeric local IP; empty with BindPort zero lets the OS choose.
+	// DNS candidates are restricted to this IP family; explicit binding is never dropped.
+	BindHost string
+	// BindPort optional local port; zero requests ephemeral. Nonzero requires BindHost.
+	BindPort uint16
 	// Transport fixed transport matching listener; zero invalid.
 	Transport Transport
 	// Host DNS name or numeric IP without scheme/path or embedded port.
@@ -137,16 +142,18 @@ func (r *GameRuntime) Connect(config GameClientConfig) (Endpoint, error) {
 		return 0, err
 	}
 	host := []byte(config.Host)
+	bind := []byte(config.BindHost)
 	var endpoint C.rnet_endpoint_t
 	status := C.rnet_go_game_client_connect(
 		handle, C.uint32_t(config.Transport), bytePointer(host), C.size_t(len(host)),
 		C.uint16_t(config.Port), bytePointer(config.JoinTicket), C.size_t(len(config.JoinTicket)),
 		C.uint64_t(config.Protocol.ID), C.uint32_t(config.Protocol.MinVersion),
 		C.uint32_t(config.Protocol.MaxVersion), C.uint64_t(config.Protocol.BuildID),
-		C.uint64_t(config.Protocol.Capabilities), &endpoint,
+		C.uint64_t(config.Protocol.Capabilities), bytePointer(bind), C.size_t(len(bind)), C.uint16_t(config.BindPort), &endpoint,
 	)
 	runtime.KeepAlive(config)
 	runtime.KeepAlive(host)
+	runtime.KeepAlive(bind)
 	return Endpoint(endpoint), statusError(status)
 }
 
@@ -162,17 +169,19 @@ func (r *GameRuntime) ConnectResume(config GameClientConfig, oldSession Session,
 		return 0, err
 	}
 	host := []byte(config.Host)
+	bind := []byte(config.BindHost)
 	var endpoint C.rnet_endpoint_t
 	status := C.rnet_go_game_client_resume_connect(
 		handle, C.uint32_t(config.Transport), bytePointer(host), C.size_t(len(host)),
 		C.uint16_t(config.Port), bytePointer(config.JoinTicket), C.size_t(len(config.JoinTicket)),
 		C.uint64_t(config.Protocol.ID), C.uint32_t(config.Protocol.MinVersion),
 		C.uint32_t(config.Protocol.MaxVersion), C.uint64_t(config.Protocol.BuildID),
-		C.uint64_t(config.Protocol.Capabilities), C.rnet_session_t(oldSession),
+		C.uint64_t(config.Protocol.Capabilities), bytePointer(bind), C.size_t(len(bind)), C.uint16_t(config.BindPort), C.rnet_session_t(oldSession),
 		bytePointer(ticket), C.size_t(len(ticket)), &endpoint,
 	)
 	runtime.KeepAlive(config)
 	runtime.KeepAlive(host)
+	runtime.KeepAlive(bind)
 	runtime.KeepAlive(ticket)
 	return Endpoint(endpoint), statusError(status)
 }

@@ -1,4 +1,3 @@
-#![allow(clippy::match_on_vec_items)]
 #![allow(clippy::enum_glob_use)]
 
 //! All structures related to Noise parameter definitions (cryptographic primitive choices, protocol
@@ -105,6 +104,10 @@ pub enum HashChoice {
     Blake2s,
     /// The BLAKE2b hash function, designed to be more efficient on 64-bit architectures.
     Blake2b,
+    #[cfg(feature = "use-blake3")]
+    /// The BLAKE3 hash function, designed to be more efficient than BLAKE2 through,
+    /// in part, parallelism and a reduced round count.
+    Blake3,
 }
 
 impl FromStr for HashChoice {
@@ -117,6 +120,8 @@ impl FromStr for HashChoice {
             "SHA512" => Ok(SHA512),
             "BLAKE2s" => Ok(Blake2s),
             "BLAKE2b" => Ok(Blake2b),
+            #[cfg(feature = "use-blake3")]
+            "BLAKE3" => Ok(Blake3),
             _ => Err(PatternProblem::UnsupportedHashType.into()),
         }
     }
@@ -276,7 +281,7 @@ mod tests {
     #[test]
     fn test_basic() {
         let p: NoiseParams = "Noise_XX_25519_AESGCM_SHA256".parse().unwrap();
-        assert!(p.handshake.modifiers.list.is_empty());
+        assert_eq!(p.handshake.modifiers.list, []);
     }
 
     #[test]
@@ -289,19 +294,19 @@ mod tests {
     #[test]
     fn test_basic_deferred() {
         let p: NoiseParams = "Noise_X1X1_25519_AESGCM_SHA256".parse().unwrap();
-        assert!(p.handshake.modifiers.list.is_empty());
+        assert_eq!(p.handshake.modifiers.list, []);
     }
 
     #[test]
     fn test_fallback_mod() {
         let p: NoiseParams = "Noise_XXfallback_25519_AESGCM_SHA256".parse().unwrap();
-        assert!(p.handshake.modifiers.list[0] == HandshakeModifier::Fallback);
+        assert_eq!(p.handshake.modifiers.list[0], HandshakeModifier::Fallback);
     }
 
     #[test]
     fn test_psk_fallback_mod() {
         let p: NoiseParams = "Noise_XXfallback+psk0_25519_AESGCM_SHA256".parse().unwrap();
-        assert!(p.handshake.modifiers.list.len() == 2);
+        assert_eq!(p.handshake.modifiers.list.len(), 2);
     }
 
     #[test]

@@ -11,3 +11,6 @@ fi
 cd "${project_dir}/examples/operations"
 "${validator}" check config prometheus.example.json
 "${validator}" test rules alerts.test.json outcomes.test.json
+
+cd "${project_dir}"
+cargo run --quiet -p rnet-game --example prometheus_snapshot | "${validator}" check metrics

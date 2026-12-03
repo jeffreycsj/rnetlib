@@ -251,8 +251,9 @@ pub enum GameEvent {
     },
     /// Opaque application data from a game-ready peer.
     Message(GameMessage),
-    /// Transport backpressure has eased; a retry may still fail if another sender fills it.
-    /// This does not report game staging capacity or delivery of a previous message.
+    /// A previously blocked staging or transport send may now be retried.
+    /// Hints are coalesced per session/queue and do not reserve capacity or confirm delivery.
+    /// Retry can still return WouldBlock; keep polling to receive later recovery hints.
     Writable {
         /// Endpoint owning the writable session.
         endpoint: Handle,

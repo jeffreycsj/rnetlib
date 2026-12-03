@@ -10,6 +10,7 @@ use crate::state::{
     game_control_event, message_event_with_integrity, push_tcp_event, receive_security_command,
     session_active, wait_for_deadline, Outbound, OutboundKind, SecurityCommand, Shared,
 };
+use crate::tcp_io::TcpIo;
 use rnet_core::{ErrorCode, Handle, Result, RnetError};
 use rnet_protocol::control::{
     decode_control, decode_record, encode_control, ProtectedKind, ProtectedMessage, Record,
@@ -22,7 +23,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 #[allow(clippy::too_many_arguments)]
@@ -30,8 +30,8 @@ pub(crate) async fn run_adaptive_session(
     shared: Arc<Shared>,
     endpoint: Handle,
     session: Handle,
-    mut stream: TcpStream,
-    mut receiver: mpsc::Receiver<Outbound>,
+    mut stream: TcpIo,
+    mut receiver: crate::outbound_queue::Receiver<Outbound>,
     mut commands: Option<mpsc::Receiver<SecurityCommand>>,
     mut transport: SecureTransport,
     mut controller: SecurityController,
@@ -39,6 +39,8 @@ pub(crate) async fn run_adaptive_session(
     let max_payload = shared.config.max_body_len + rnet_protocol::HEADER_LEN + 64;
     let mut records = RecordReader::new(max_payload + 84);
     let mut transition_deadline = None;
+    let closed = stream.closed.clone();
+    let mut last_activity = Instant::now();
     let server_authoritative = commands.is_some();
     let mut automatic_rekey = AutoRekey::new(
         shared.config.security_policy.rekey_after,
@@ -46,6 +48,13 @@ pub(crate) async fn run_adaptive_session(
         Instant::now(),
     );
     let (phase, error) = loop {
+        // Partial input is not activity: a slow drip cannot reserve a route forever.
+        if last_activity.elapsed() >= shared.config.tcp_idle_timeout {
+            break (
+                "tcp_idle",
+                RnetError::new(ErrorCode::Timeout, "TCP session idle deadline expired"),
+            );
+        }
         // Drain complete records before polling again; an outbound wakeup cannot discard a
         // partially received length prefix or body from the previous read.
         match records.take() {
@@ -72,6 +81,7 @@ pub(crate) async fn run_adaptive_session(
                         .fetch_add(1, Ordering::Relaxed);
                     break ("tcp_inbound", error);
                 }
+                last_activity = Instant::now();
                 if !controller.is_transitioning() {
                     transition_deadline = None;
                 }
@@ -99,6 +109,10 @@ pub(crate) async fn run_adaptive_session(
         // receive its acknowledgement. Encoding at pickup uses the active mode at that moment,
         // not the mode when the application originally queued its bytes.
         tokio::select! {
+            _ = closed.notified() => break ("tcp_closed", RnetError::new(ErrorCode::Cancelled, "TCP session closed")),
+            _ = tokio::time::sleep_until((last_activity + shared.config.tcp_idle_timeout).into()) => {
+                break ("tcp_idle", RnetError::new(ErrorCode::Timeout, "TCP session idle deadline expired"));
+            }
             inbound = stream.read_buf(records.buffer_mut()) => {
                 match inbound {
                     Ok(0) => break ("tcp_read", RnetError::new(ErrorCode::IoError, "peer closed TCP stream")),
@@ -116,7 +130,7 @@ pub(crate) async fn run_adaptive_session(
                         &mut stream, &mut transport, controller.epoch(), ProtectedKind::GameControl,
                         &outbound.bytes, max_payload,
                     ).await,
-                    OutboundKind::Data if controller.mode() == SecurityMode::Encrypted => write_protected(
+                    OutboundKind::Data if outbound.require_encryption || controller.mode() == SecurityMode::Encrypted => write_protected(
                         &mut stream, &mut transport, controller.epoch(), ProtectedKind::Data,
                         &outbound.bytes, max_payload,
                     ).await,
@@ -127,8 +141,9 @@ pub(crate) async fn run_adaptive_session(
                     ).await,
                 };
                 if let Err(error) = result { break ("tcp_write", error); }
+                last_activity = Instant::now();
                 shared.metrics.bytes_sent.fetch_add(outbound.bytes.len() as u64, Ordering::Relaxed);
-                if controller.mode() == SecurityMode::Encrypted || outbound.kind == OutboundKind::GameControl {
+                if outbound.require_encryption || controller.mode() == SecurityMode::Encrypted || outbound.kind == OutboundKind::GameControl {
                     automatic_rekey.record_encrypted_bytes(outbound.bytes.len());
                 }
             }
@@ -143,10 +158,16 @@ pub(crate) async fn run_adaptive_session(
                         controller.begin_rekey()
                     }
                 };
-                let Ok(control) = control else { continue };
+                let Ok(control) = control else {
+                    if matches!(command, SecurityCommand::SetMode(_)) {
+                        crate::security_state::commit(&shared, session, controller.mode(), SecurityOperation::ModeSwitch);
+                    }
+                    continue;
+                };
                 if let Err(error) = write_control(
                     &mut stream, &mut transport, controller.epoch(), control, max_payload,
                 ).await { break ("tcp_security_write", RnetError::new(ErrorCode::IoError, error.to_string())); }
+                last_activity = Instant::now();
                 transition_deadline = Some(
                     tokio::time::Instant::now() + shared.config.handshake_timeout,
                 );
@@ -157,6 +178,7 @@ pub(crate) async fn run_adaptive_session(
                 if let Err(error) = write_control(
                     &mut stream, &mut transport, controller.epoch(), control, max_payload,
                 ).await { break ("tcp_rekey_write", RnetError::new(ErrorCode::IoError, error.to_string())); }
+                last_activity = Instant::now();
                 transition_deadline = Some(
                     tokio::time::Instant::now() + shared.config.handshake_timeout,
                 );
@@ -183,7 +205,7 @@ async fn process_inbound(
     shared: &Arc<Shared>,
     endpoint: Handle,
     session: Handle,
-    stream: &mut TcpStream,
+    stream: &mut TcpIo,
     transport: &mut SecureTransport,
     controller: &mut SecurityController,
     record: Record,
@@ -209,13 +231,9 @@ async fn process_inbound(
     };
     match message.kind {
         ProtectedKind::Data => {
-            if record.kind == RecordKind::Protected && controller.mode() != SecurityMode::Encrypted
-            {
-                return Err(RnetError::new(
-                    ErrorCode::ProtocolError,
-                    "encrypted data in plaintext mode",
-                ));
-            }
+            // Protected backlog may cross a plaintext downgrade. Authentication is
+            // stronger than the active minimum; accepting it never admits plaintext
+            // into encrypted mode (the outer record-kind check still rejects that).
             let frame = decode_datagram(&message.payload, shared.config.max_body_len)?;
             shared
                 .metrics
@@ -297,6 +315,7 @@ async fn push_security_changed(
     controller: &SecurityController,
     operation: SecurityOperation,
 ) {
+    crate::security_state::commit(shared, session, controller.mode(), operation);
     let event = security_changed_event(
         endpoint,
         session,
@@ -308,7 +327,7 @@ async fn push_security_changed(
 }
 
 async fn write_control(
-    stream: &mut TcpStream,
+    stream: &mut TcpIo,
     transport: &mut SecureTransport,
     epoch: u64,
     control: rnet_protocol::control::Control,

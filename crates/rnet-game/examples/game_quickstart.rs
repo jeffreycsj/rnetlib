@@ -298,7 +298,7 @@ impl PendingSends {
     }
 
     // true means retry after a positive-capacity poll, not immediately or only on
-    // Writable (which describes transport capacity, not this game-stage queue).
+    // Writable (a coalesced recovery hint, not a reservation).
     fn flush(
         &mut self,
         mut send: impl FnMut(&[u8]) -> Result<()>,

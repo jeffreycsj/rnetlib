@@ -15,6 +15,7 @@ use crate::state::{
     push_endpoint_error, push_tcp_event, session_event, ByteBudget, Outbound, SecurityCommand,
     SessionRoute, SessionTarget, Shared,
 };
+use crate::tcp_io::{bounded_write, TcpIo};
 use crate::tcp_socket::configure_tokio_tcp;
 use crate::MAX_HANDSHAKE_RECORD;
 use rnet_core::{ErrorCode, EventType, Handle, Lifecycle, Result, RnetError};
@@ -26,7 +27,7 @@ use rnet_security::transition::{Role, SecurityController};
 use rnet_security::{InitiatorHandshake, Keypair, ResponderHandshake, SecureTransport};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;
@@ -94,7 +95,8 @@ pub(crate) async fn run_adaptive_tcp_listener(
                         continue;
                     }
                 };
-                let (sender, receiver) = mpsc::channel(shared.config.write_queue_capacity);
+                let (sender, receiver) =
+                    crate::outbound_queue::channel(shared.config.write_queue_capacity);
                 let (auth_sender, auth_receiver) = oneshot::channel();
                 let (security_sender, security_receiver) = mpsc::channel(1);
                 let session = {
@@ -110,10 +112,13 @@ pub(crate) async fn run_adaptive_tcp_listener(
                             endpoint,
                             target: SessionTarget::Tcp(sender),
                             established: false,
+                            opened_observed: false,
                             auth_decision: Some(auth_sender),
                             security_commands: Some(security_sender),
                             allows_game_controls: true,
                             queued_bytes: ByteBudget::new(shared.config.max_session_queued_bytes),
+                            closed: std::sync::Arc::new(tokio::sync::Notify::new()),
+                            security: crate::SessionSecurityState::default(),
                         },
                     ) {
                         Ok(session) => session,
@@ -158,13 +163,14 @@ async fn adaptive_server_flow(
     shared: Arc<Shared>,
     endpoint: Handle,
     session: Handle,
-    mut stream: TcpStream,
-    receiver: mpsc::Receiver<Outbound>,
+    stream: TcpStream,
+    receiver: crate::outbound_queue::Receiver<Outbound>,
     security_receiver: mpsc::Receiver<SecurityCommand>,
     auth_receiver: oneshot::Receiver<bool>,
     local_key: Keypair,
     initial_mode: SecurityMode,
 ) -> Result<()> {
+    let mut stream = TcpIo::new(stream, &shared, session)?;
     let started = Instant::now();
     expect_kind(
         timeout(
@@ -252,7 +258,7 @@ async fn adaptive_server_flow(
     }
     // Publish readiness only after the encrypted authorization decision has been sent. In
     // particular, a connected TCP socket must never appear as an authorized game session.
-    mark_session_established(&shared, session)?;
+    mark_session_established(&shared, session, initial_mode)?;
     push_tcp_event(
         &shared,
         session_event(EventType::SessionOpened, endpoint, session),
@@ -277,12 +283,13 @@ pub(crate) async fn run_adaptive_tcp_client(
     shared: Arc<Shared>,
     endpoint: Handle,
     session: Handle,
-    mut stream: TcpStream,
-    receiver: mpsc::Receiver<Outbound>,
+    stream: TcpStream,
+    receiver: crate::outbound_queue::Receiver<Outbound>,
     client_security: ClientSecurity,
     join_payload: Vec<u8>,
 ) {
     let result = async {
+        let mut stream = TcpIo::new(stream, &shared, session)?;
         let started = Instant::now();
         write_wire(
             &mut stream,
@@ -380,7 +387,7 @@ pub(crate) async fn run_adaptive_tcp_client(
         shared
             .latencies
             .record(LatencyKind::CryptoHandshake, started.elapsed());
-        mark_session_established(&shared, session)?;
+        mark_session_established(&shared, session, initial_mode)?;
         push_tcp_event(
             &shared,
             session_event(EventType::SessionOpened, endpoint, session),
@@ -408,7 +415,7 @@ pub(crate) async fn run_adaptive_tcp_client(
 }
 
 pub(crate) async fn write_protected(
-    stream: &mut TcpStream,
+    stream: &mut TcpIo,
     transport: &mut SecureTransport,
     epoch: u64,
     kind: ProtectedKind,
@@ -426,7 +433,7 @@ pub(crate) async fn write_protected(
 }
 
 async fn read_protected(
-    stream: &mut TcpStream,
+    stream: &mut TcpIo,
     transport: &mut SecureTransport,
     max_payload: usize,
 ) -> Result<(u64, ProtectedMessage)> {
@@ -463,7 +470,16 @@ fn expect_kind(record: Record, kind: RecordKind) -> Result<Record> {
     Ok(record)
 }
 
-pub(crate) async fn read_wire(stream: &mut TcpStream, max_payload: usize) -> Result<Record> {
+pub(crate) async fn read_wire(stream: &mut TcpIo, max_payload: usize) -> Result<Record> {
+    let closed = stream.closed.clone();
+    tokio::select! {
+        biased;
+        _ = closed.notified() => Err(RnetError::new(ErrorCode::Cancelled, "TCP session closed during read")),
+        result = read_wire_inner(stream, max_payload) => result,
+    }
+}
+
+async fn read_wire_inner(stream: &mut TcpIo, max_payload: usize) -> Result<Record> {
     let length = stream.read_u32().await? as usize;
     if length > max_payload + 20 {
         return Err(RnetError::new(
@@ -477,14 +493,44 @@ pub(crate) async fn read_wire(stream: &mut TcpStream, max_payload: usize) -> Res
 }
 
 pub(crate) async fn write_wire(
-    stream: &mut TcpStream,
+    stream: &mut TcpIo,
     record: &Record,
     max_payload: usize,
 ) -> Result<()> {
     let encoded = encode_record(record, max_payload)?;
+    bounded_write(
+        write_prefixed(&mut stream.socket, &encoded),
+        stream.write_timeout,
+        &stream.closed,
+    )
+    .await
+}
+
+async fn write_prefixed(stream: &mut (impl AsyncWrite + Unpin), encoded: &[u8]) -> Result<()> {
     let length = u32::try_from(encoded.len())
         .map_err(|_| RnetError::new(ErrorCode::MessageTooLarge, "record is too large"))?;
-    stream.write_u32(length).await?;
-    stream.write_all(&encoded).await?;
+    let prefix = length.to_be_bytes();
+    let mut head = prefix.as_slice();
+    let mut body = encoded;
+    // TCP supports vectored writes: normally the prefix and body share one
+    // submission, without allocating/copying a second combined buffer. Respect
+    // short writes across either slice and treat zero progress as a real failure.
+    while !head.is_empty() || !body.is_empty() {
+        let slices = [std::io::IoSlice::new(head), std::io::IoSlice::new(body)];
+        let written = stream.write_vectored(&slices).await?;
+        if written == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+        }
+        if written < head.len() {
+            head = &head[written..];
+        } else {
+            body = &body[written - head.len()..];
+            head = &[];
+        }
+    }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tcp_write_tests.rs"]
+mod write_tests;

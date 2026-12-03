@@ -28,7 +28,7 @@ pub(crate) async fn process(
     endpoint: Handle,
     socket: &Arc<UdpSocket>,
     wire: &mut DatagramWire,
-    sender: &mpsc::Sender<(SocketAddr, Outbound)>,
+    sender: &crate::outbound_queue::Sender<(SocketAddr, Outbound)>,
     security: &EndpointSecurity,
     client_security: Option<&ClientSecurity>,
     cleanup_sender: &mpsc::UnboundedSender<DatagramCleanup>,
@@ -37,15 +37,18 @@ pub(crate) async fn process(
     peers: &mut HashMap<SocketAddr, Peer>,
     peer: SocketAddr,
     record: Record,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut advances_control = true;
     let previous = peers.remove(&peer);
     let next = match (security, previous, record.kind) {
         (EndpointSecurity::AdaptiveServer { .. }, Some(state @ Peer::ServerReject { .. }), _) => {
+            advances_control = false;
             Some(state)
         }
         (EndpointSecurity::AdaptiveServer { .. }, previous, RecordKind::ClientHello)
             if record.payload.len() != COOKIE_LEN || !cookie.validate(peer, &record.payload) =>
         {
+            advances_control = false;
             wire.send_response(
                 socket,
                 peer,
@@ -64,6 +67,7 @@ pub(crate) async fn process(
         (EndpointSecurity::AdaptiveServer { .. }, Some(state), RecordKind::ClientHello)
             if state.session().is_some() =>
         {
+            advances_control = false;
             Some(state)
         }
         (
@@ -239,10 +243,13 @@ pub(crate) async fn process(
                         },
                     },
                     established: false,
+                    opened_observed: false,
                     auth_decision: Some(auth_tx),
                     security_commands: Some(cmd_tx),
                     allows_game_controls: true,
                     queued_bytes: ByteBudget::new(shared.config.max_session_queued_bytes),
+                    closed: std::sync::Arc::new(tokio::sync::Notify::new()),
+                    security: crate::SessionSecurityState::default(),
                 },
             )?;
             let mut event = session_event(EventType::AuthRequest, endpoint, session);
@@ -306,7 +313,7 @@ pub(crate) async fn process(
                 32,
             )
             .await?;
-            mark_session_established(shared, session)?;
+            mark_session_established(shared, session, mode)?;
             try_push_session_event(
                 shared,
                 session_event(EventType::SessionOpened, endpoint, session),
@@ -358,6 +365,7 @@ pub(crate) async fn process(
                 );
                 return Err(error);
             }
+            advances_control = result.expect("error branch returned above");
             if !controller.is_transitioning() {
                 transition_deadline = None;
             }
@@ -370,10 +378,13 @@ pub(crate) async fn process(
                 transition_deadline,
             })
         }
-        (_, old, _) => old,
+        (_, old, _) => {
+            advances_control = false;
+            old
+        }
     };
     if let Some(state) = next {
         peers.insert(peer, state);
     }
-    Ok(())
+    Ok(advances_control)
 }

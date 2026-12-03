@@ -1,6 +1,6 @@
 //! Single-winner session cleanup and bounded, local-only close diagnostics.
 
-use crate::state::{publish_lifecycle, release_pending_session, session_event, Shared};
+use crate::state::{publish_lifecycle, release_session_route, session_event, Shared};
 use rnet_core::{ErrorCode, EventType, Handle, RnetError};
 use std::sync::Arc;
 
@@ -54,7 +54,7 @@ fn close(
         // Removing the route chooses the winner: concurrent cleanup cannot duplicate either the
         // event or counters. Keep the same cleanup/notification order for callers without detail.
         shared.latest.forget_session(session);
-        release_pending_session(shared, &route);
+        release_session_route(shared, session, &route);
         shared.metrics.record_session_closed(reason);
         route.target.request_cleanup(session);
         if joining && !route.established {
@@ -90,12 +90,12 @@ pub(crate) fn diagnostic_bytes(phase: &str, error: &RnetError) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{diagnostic_bytes, remove_session_with_error, remove_session_with_reason};
+    use crate::outbound_queue as mpsc;
     use crate::state::SessionTarget;
     use crate::{NetworkRuntime, RuntimeConfig};
     use rnet_core::{ErrorCode, EventType, RnetError};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
-    use tokio::sync::mpsc;
 
     #[test]
     fn racing_failures_publish_and_count_one_close() {

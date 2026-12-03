@@ -93,6 +93,8 @@ pub struct ScheduledQueueSnapshot {
 }
 
 pub(crate) struct ScheduledMessage {
+    /// Admission-time protection floor; a later downgrade must not expose queued data.
+    pub(crate) require_encryption: bool,
     pub(crate) session: Handle,
     pub(crate) payload: Bytes,
     pub(crate) sequence: Option<u32>,
@@ -110,6 +112,7 @@ impl ScheduledMessage {
 }
 
 pub(crate) struct ScheduledQueue {
+    blocked: crate::writable::BlockedSends<usize>,
     queues: [FairPriorityQueue; 4],
     session_bytes: HashMap<Handle, usize>,
     max_total_bytes: usize,
@@ -135,6 +138,16 @@ impl FairPriorityQueue {
             self.sessions.push_back(session);
         }
         queue.push_back(message);
+    }
+
+    fn retry_front(&mut self, message: ScheduledMessage) {
+        let session = message.session;
+        let queue = self.messages.entry(session).or_default();
+        if queue.is_empty() {
+            self.sessions.push_back(session);
+        }
+        // Rotate sessions for fairness, but never let a later message overtake its own head.
+        queue.push_front(message);
     }
 
     fn pop(&mut self) -> Option<ScheduledMessage> {
@@ -181,6 +194,7 @@ impl ScheduledQueue {
             ));
         }
         Ok(Self {
+            blocked: Default::default(),
             queues: array::from_fn(|_| FairPriorityQueue::default()),
             session_bytes: HashMap::new(),
             max_total_bytes: config.max_queued_bytes,
@@ -193,14 +207,13 @@ impl ScheduledQueue {
         })
     }
 
-    pub(crate) fn enqueue(&mut self, message: ScheduledMessage) -> Result<()> {
-        let bytes = message.reserved_bytes();
+    fn fits(&self, session: Handle, bytes: usize) -> bool {
         let session_bytes = self
             .session_bytes
-            .get(&message.session)
+            .get(&session)
             .copied()
             .unwrap_or_default();
-        let fits = self.counters.queued_messages < self.max_messages
+        self.counters.queued_messages < self.max_messages
             && self
                 .counters
                 .queued_bytes
@@ -208,8 +221,26 @@ impl ScheduledQueue {
                 .is_some_and(|total| total <= self.max_total_bytes)
             && session_bytes
                 .checked_add(bytes)
-                .is_some_and(|total| total <= self.max_session_bytes);
+                .is_some_and(|total| total <= self.max_session_bytes)
+    }
+
+    pub(crate) fn take_writable(&mut self) -> Option<Handle> {
+        let mut blocked = std::mem::take(&mut self.blocked);
+        let session = blocked.take_ready(|session, bytes| self.fits(session, bytes));
+        self.blocked = blocked;
+        session
+    }
+
+    pub(crate) fn enqueue(&mut self, message: ScheduledMessage) -> Result<()> {
+        let bytes = message.reserved_bytes();
+        let session_bytes = self
+            .session_bytes
+            .get(&message.session)
+            .copied()
+            .unwrap_or_default();
+        let fits = self.fits(message.session, bytes);
         if !fits {
+            self.blocked.record(message.session, bytes, usize::min);
             self.counters.admission_rejected = self.counters.admission_rejected.saturating_add(1);
             return Err(RnetError::new(
                 ErrorCode::WouldBlock,
@@ -251,10 +282,11 @@ impl ScheduledQueue {
     pub(crate) fn requeue(&mut self, message: ScheduledMessage) {
         self.counters.backpressure_requeued = self.counters.backpressure_requeued.saturating_add(1);
         let priority = message.priority.index();
-        self.queues[priority].push(message);
+        self.queues[priority].retry_front(message);
     }
 
     pub(crate) fn forget_session(&mut self, session: Handle) -> usize {
+        self.blocked.forget(session);
         let mut dropped = 0usize;
         for queue in &mut self.queues {
             dropped += queue.remove_session(session);
@@ -286,6 +318,7 @@ impl ScheduledQueue {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.blocked.clear();
         let dropped = self.counters.queued_messages;
         self.queues.iter_mut().for_each(FairPriorityQueue::clear);
         self.session_bytes.clear();

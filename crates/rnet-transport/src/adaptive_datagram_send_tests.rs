@@ -33,6 +33,7 @@ enum Fault {
     Encode,
     Socket,
     Backpressure,
+    LatestBackpressure,
 }
 
 fn exercise(fault: Fault) {
@@ -42,9 +43,9 @@ fn exercise(fault: Fault) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         // An IPv4-only socket cannot send to IPv6; no external network or timing race is needed.
         let peer: SocketAddr = "[::1]:9".parse().unwrap();
-        let (sender, _receiver) = mpsc::channel(8);
+        let (sender, _receiver) = crate::outbound_queue::channel(8);
         let (cleanup, mut cleanup_rx) = mpsc::unbounded_channel();
-        let target = if matches!(fault, Fault::Backpressure) {
+        let target = if matches!(fault, Fault::Backpressure | Fault::LatestBackpressure) {
             SessionTarget::Kcp {
                 sender,
                 peer,
@@ -75,19 +76,27 @@ fn exercise(fault: Fault) {
         } else {
             Bytes::from_static(b"private-queued-payload")
         };
-        let kind = if matches!(fault, Fault::Backpressure) {
+        let kind = if matches!(fault, Fault::Backpressure | Fault::LatestBackpressure) {
             Transport::Kcp
         } else {
             Transport::Udp
         };
         let mut wire = DatagramWire::new_with_limits(kind, 1200, 8, 4096, 1);
         wire.authorize_peer(peer, 37).unwrap();
+        let budget = crate::state::ByteBudget::new(128);
+        let slot = crate::latest::LatestSlot::new(
+            Outbound::with_budgets(bytes.clone(), &budget, &budget)
+                .unwrap_or_else(|_| Outbound::new(bytes.clone())),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        );
+        let first = if matches!(fault, Fault::LatestBackpressure) {
+            Outbound::with_latest_slot(std::sync::Arc::clone(&slot))
+        } else {
+            Outbound::new(bytes.clone())
+        };
         let mut deferred = HashMap::from([(
             peer,
-            VecDeque::from([
-                Outbound::new(bytes.clone()),
-                Outbound::new(Bytes::from_static(b"second message")),
-            ]),
+            VecDeque::from([first, Outbound::new(Bytes::from_static(b"second message"))]),
         )]);
         let mut count = 2;
         flush_deferred(
@@ -102,11 +111,18 @@ fn exercise(fault: Fault) {
         )
         .await;
         let events = runtime.poll_events(8, Duration::ZERO);
-        if matches!(fault, Fault::Backpressure) {
+        if matches!(fault, Fault::Backpressure | Fault::LatestBackpressure) {
             assert!(events.is_empty(), "backpressure must not close a session");
             assert!(session_active(&runtime.shared, session));
             assert_eq!(count, 2);
-            assert_eq!(deferred[&peer][0].bytes, bytes);
+            if matches!(fault, Fault::LatestBackpressure) {
+                assert!(
+                    slot.replace(Bytes::from_static(b"newest")).unwrap(),
+                    "KCP backpressure ended replaceability before send"
+                );
+            } else {
+                assert_eq!(deferred[&peer][0].bytes, bytes);
+            }
             assert!(peers.contains_key(&peer));
             assert!(wire.has_peer(peer));
             assert!(cleanup_rx.try_recv().is_err());
@@ -156,4 +172,9 @@ fn deferred_socket_failure_retains_os_error_and_cleans_pending_messages() {
 #[test]
 fn kcp_backpressure_preserves_deferred_message_without_closing_or_logging() {
     exercise(Fault::Backpressure);
+}
+
+#[test]
+fn kcp_backpressure_keeps_latest_slot_replaceable() {
+    exercise(Fault::LatestBackpressure);
 }

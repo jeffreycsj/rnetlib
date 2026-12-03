@@ -65,6 +65,7 @@ impl NetworkRuntime {
             send_budget,
             latest: crate::latest::LatestRegistry::default(),
             stopped_event_emitted: Mutex::new(false),
+            writable: Mutex::new(crate::writable::Waiters::default()),
         });
         let _ = shared
             .events
@@ -72,7 +73,7 @@ impl NetworkRuntime {
         Ok(Self { runtime, shared })
     }
 
-    fn open_endpoint(&self, config: EndpointConfig) -> Result<Handle> {
+    pub(crate) fn validate_endpoint(&self, config: &EndpointConfig) -> Result<()> {
         if self.shared.state.load() != Lifecycle::Running {
             return Err(RnetError::new(
                 ErrorCode::InvalidState,
@@ -105,6 +106,11 @@ impl NetworkRuntime {
                 "plaintext business data is disabled by security policy",
             ));
         }
+        Ok(())
+    }
+
+    fn open_endpoint(&self, config: EndpointConfig) -> Result<Handle> {
+        self.validate_endpoint(&config)?;
         match (config.transport, config.security.clone()) {
             (
                 Transport::Tcp,

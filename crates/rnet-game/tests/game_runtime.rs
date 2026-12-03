@@ -187,7 +187,7 @@ fn heartbeat_quality_uses_protected_controls_even_when_business_data_is_plaintex
         );
         let prometheus = runtime.prometheus_snapshot();
         assert!(prometheus.contains("rnet_game_heartbeat_replies_matched_total "));
-        assert!(prometheus.contains("rnet_game_heartbeat_rtt_us{quantile=\"0.99\"}"));
+        assert!(prometheus.contains("rnet_game_heartbeat_rtt_seconds{quantile=\"0.99\"}"));
         runtime
             .set_encryption(server_session, true)
             .expect("enable business encryption while heartbeats continue");
@@ -642,6 +642,7 @@ fn client_can_join_by_hostname_without_exposing_transport_on_send() {
         .expect("listener");
     let client = runtime
         .connect_host(GameHostClientConfig {
+            bind_addr: None,
             transport: Transport::Tcp,
             host: "localhost".to_owned(),
             port: runtime

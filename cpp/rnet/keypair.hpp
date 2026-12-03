@@ -30,7 +30,8 @@ class Keypair {
   Keypair &operator=(const Keypair &) = delete;
 
   /// Transfers identity and clears the moved-from arrays; do not use other as an identity.
-  Keypair(Keypair &&other) noexcept : raw_(other.raw_) {
+  Keypair(Keypair &&other) noexcept : raw_(other.raw_), valid_(other.valid_) {
+    other.valid_ = false;
     std::fill(other.raw_.private_key, other.raw_.private_key + 32, 0);
     std::fill(other.raw_.public_key, other.raw_.public_key + 32, 0);
   }
@@ -40,6 +41,8 @@ class Keypair {
     if (this != &other) {
       std::fill(raw_.private_key, raw_.private_key + 32, 0);
       raw_ = other.raw_;
+      valid_ = other.valid_;
+      other.valid_ = false;
       std::fill(other.raw_.private_key, other.raw_.private_key + 32, 0);
       std::fill(other.raw_.public_key, other.raw_.public_key + 32, 0);
     }
@@ -55,10 +58,11 @@ class Keypair {
     }
   }
 
-  /// Borrowed 32 secret bytes; valid until move/destruction. Never log or retain this pointer.
-  const uint8_t *private_key() const { return &raw_.private_key[0]; }
-  /// Borrowed 32 public bytes; copy before moving/destroying this object.
-  const uint8_t *public_key() const { return &raw_.public_key[0]; }
+  /// Borrowed 32 secret bytes; valid until move/destruction. Moved-from access throws logic_error.
+  /// Never log or retain this pointer.
+  const uint8_t *private_key() const { require_identity(); return &raw_.private_key[0]; }
+  /// Borrowed 32 public bytes; moved-from access throws logic_error. Copy before move/destruction.
+  const uint8_t *public_key() const { require_identity(); return &raw_.public_key[0]; }
 
  private:
   struct RestoreTag {};
@@ -72,7 +76,11 @@ class Keypair {
     check(rnet_keypair_from_private(bytes, &raw_));
   }
 
-  rnet_keypair_t raw_;
+  void require_identity() const {
+    if (!valid_) throw std::logic_error("keypair was moved from");
+  }
+  rnet_keypair_t raw_{};
+  bool valid_ = true;
 };
 
 }  // namespace rnet

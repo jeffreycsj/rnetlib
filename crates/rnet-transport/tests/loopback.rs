@@ -536,3 +536,37 @@ fn prometheus_snapshot_exports_resource_and_p999_metrics() {
     assert!(text.contains("quantile=\"0.999\""));
     assert!(text.contains("rnet_admission_rejected_total"));
 }
+
+#[test]
+fn stop_live_idle_sessions_does_not_spend_the_drain_deadline() {
+    let runtime = test_runtime();
+    let server = listener(&runtime, Transport::Tcp, "127.0.0.1:0").unwrap();
+    let client = connect(
+        &runtime,
+        Transport::Tcp,
+        runtime.endpoint_local_addr(server).unwrap(),
+    );
+    session_pair(&runtime, server, client);
+    let started = Instant::now();
+    runtime.stop(Duration::from_secs(2)).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "idle sessions are not pending writes"
+    );
+}
+
+#[test]
+fn stop_inside_another_tokio_runtime_does_not_panic() {
+    let runtime = test_runtime();
+    let outer = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Drop the owned runtimes outside the async context; this test covers the
+    // public synchronous stop operation, not Tokio Runtime's own Drop contract.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        outer.block_on(async { runtime.stop(Duration::from_millis(20)) })
+    }));
+    assert!(result.is_ok(), "stop nested Runtime::block_on and panicked");
+    result.unwrap().unwrap();
+}

@@ -2,9 +2,7 @@
 
 use crate::metrics::AdmissionRejectReason;
 use crate::runtime::NetworkRuntime;
-use crate::state::{
-    release_pending_session, ByteBudget, EndpointRecord, SessionRoute, SessionTarget,
-};
+use crate::state::{ByteBudget, EndpointRecord, SessionRoute, SessionTarget};
 use rnet_core::{ErrorCode, Event, EventType, Handle, Result, RnetError, Transport};
 use std::net::SocketAddr;
 use tokio::sync::oneshot;
@@ -62,10 +60,13 @@ impl NetworkRuntime {
                 endpoint,
                 target,
                 established: true,
+                opened_observed: true,
                 auth_decision: None,
                 security_commands: None,
                 allows_game_controls: false,
                 queued_bytes: ByteBudget::new(self.shared.config.max_session_queued_bytes),
+                closed: std::sync::Arc::new(tokio::sync::Notify::new()),
+                security: crate::SessionSecurityState::default(),
             })
     }
 
@@ -82,10 +83,13 @@ impl NetworkRuntime {
                 endpoint,
                 target,
                 established: false,
+                opened_observed: false,
                 auth_decision,
                 security_commands: None,
                 allows_game_controls,
                 queued_bytes: ByteBudget::new(self.shared.config.max_session_queued_bytes),
+                closed: std::sync::Arc::new(tokio::sync::Notify::new()),
+                security: crate::SessionSecurityState::default(),
             },
         )
     }
@@ -103,19 +107,6 @@ impl NetworkRuntime {
             .lock()
             .expect("endpoint table poisoned")
             .remove(endpoint);
-    }
-
-    pub(crate) fn discard_session(&self, session: Handle) {
-        if let Some(route) = self
-            .shared
-            .sessions
-            .lock()
-            .expect("session table poisoned")
-            .remove(session)
-        {
-            self.shared.latest.forget_session(session);
-            release_pending_session(&self.shared, &route);
-        }
     }
 }
 

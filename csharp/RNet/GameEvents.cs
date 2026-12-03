@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace RNet;
 
 /// <summary>Game event discriminant; session readiness and transport opening are different states.</summary>
@@ -160,29 +162,33 @@ public sealed unsafe partial class GameRuntime {
     public GameEvent[] Poll(int capacity = 64, uint timeoutMs = 0) {
         if (capacity < 0 || capacity > 4096) throw new ArgumentOutOfRangeException(nameof(capacity));
         using var h = Lease();
-        var raw = new Native.Event[capacity];
-        fixed (Native.Event* events = raw) {
-            nuint count = 0;
-            try {
-                Native.Check(Native.rnet_game_poll_events(h.Value, events, (nuint)capacity, timeoutMs, out count));
-                var result = new GameEvent[checked((int)count)];
-                for (int i = 0; i < result.Length; i++) {
-                    var e = events[i];
-                    result[i] = new GameEvent {
-                        Type = (GameEventType)e.Type, Endpoint = e.Endpoint, Session = e.Session,
-                        RelatedSession = e.RelatedSession, Status = e.Status,
-                        Data = Native.Copy(e.Data, e.Length), AuxiliaryData = Native.Copy(e.Aux, e.AuxLength),
-                        ClientPublicKey = new ReadOnlySpan<byte>(e.PeerKey, 32).ToArray(),
-                        BuildId = e.BuildId, Capabilities = e.Capabilities, Encrypted = e.Encrypted != 0,
-                        SecurityEpoch = e.SecurityEpoch, SecurityOperation = e.SecurityOperation,
-                        QualityGrade = e.QualityGrade, QualityBasis = e.QualityBasis,
-                        LastRttUs = e.LastRttUs, JitterUs = e.JitterUs, QualitySamples = e.QualitySamples,
-                        Sequence = e.HasSequence == 0 ? null : e.Sequence, Tick = e.HasTick == 0 ? null : e.Tick,
-                        CorrelationId = events[i].CorrelationId
-                    };
-                }
-                return result;
-            } finally { RuntimeOwner.ReleaseBuffers(h.Value, events, count); }
-        }
+        // Rent per call so concurrent polls never share a pinned output array.
+        // Return clears copied identity bytes and stale native pointers/tokens.
+        var raw = ArrayPool<Native.Event>.Shared.Rent(Math.Max(1, capacity));
+        try {
+            fixed (Native.Event* events = raw) {
+                nuint count = 0;
+                try {
+                    Native.Check(Native.rnet_game_poll_events(h.Value, events, (nuint)capacity, timeoutMs, out count));
+                    var result = new GameEvent[checked((int)count)];
+                    for (int i = 0; i < result.Length; i++) {
+                        var e = events[i];
+                        result[i] = new GameEvent {
+                            Type = (GameEventType)e.Type, Endpoint = e.Endpoint, Session = e.Session,
+                            RelatedSession = e.RelatedSession, Status = e.Status,
+                            Data = Native.Copy(e.Data, e.Length), AuxiliaryData = Native.Copy(e.Aux, e.AuxLength),
+                            ClientPublicKey = new ReadOnlySpan<byte>(e.PeerKey, 32).ToArray(),
+                            BuildId = e.BuildId, Capabilities = e.Capabilities, Encrypted = e.Encrypted != 0,
+                            SecurityEpoch = e.SecurityEpoch, SecurityOperation = e.SecurityOperation,
+                            QualityGrade = e.QualityGrade, QualityBasis = e.QualityBasis,
+                            LastRttUs = e.LastRttUs, JitterUs = e.JitterUs, QualitySamples = e.QualitySamples,
+                            Sequence = e.HasSequence == 0 ? null : e.Sequence, Tick = e.HasTick == 0 ? null : e.Tick,
+                            CorrelationId = events[i].CorrelationId
+                        };
+                    }
+                    return result;
+                } finally { RuntimeOwner.ReleaseBuffers(h.Value, events, count); }
+            }
+        } finally { ArrayPool<Native.Event>.Shared.Return(raw, clearArray: true); }
     }
 }
